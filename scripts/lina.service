@@ -1,0 +1,56 @@
+# lina.service — unified LINA Core systemd unit
+#
+# Phase 1 (ExecStartPre): Carve the DragonCache — reserves huge pages,
+#   mounts hugetlbfs, creates the IPC pool + pins model weights.
+# Phase 2 (ExecStart): Launch lina_core in headless mode with env config.
+#
+# Install:
+#   sudo cp scripts/lina.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now lina.service
+#
+# The pool is transient — rebuilt on every boot. Memories live in PostgreSQL.
+
+[Unit]
+Description=LINA Core — Language Intuitive Neural Architecture
+Documentation=https://github.com/LiNa2026
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=server
+Group=server
+WorkingDirectory=/home/server/CLionProjects/LiNa2026
+
+# Environment
+EnvironmentFile=/home/server/CLionProjects/LiNa2026/.env
+
+# Phase 1: Carve the DragonCache (needs root for huge pages)
+ExecStartPre=/usr/bin/sudo /home/server/CLionProjects/LiNa2026/cmake-build-debug/dragoncache_carve
+
+# Phase 2: Launch LINA Core
+ExecStart=/home/server/CLionProjects/LiNa2026/cmake-build-debug/lina_core --headless
+
+# Restart policy
+Restart=on-failure
+RestartSec=10
+StartLimitBurst=3
+StartLimitIntervalSec=60
+
+# Resource limits
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lina
+
+# Security hardening (but allow huge page mmap)
+NoNewPrivileges=no
+ProtectSystem=false
+ProtectHome=false
+
+[Install]
+WantedBy=multi-user.target
