@@ -1,0 +1,9 @@
+/LiNa2026_references/
+/cmake-build-debug/
+/cmake-build-default/
+/cmake-build-minsizerel/
+/cmake-build-release/
+/cmake-build-relwithdebinfo/
+/.env
+/models/
+/.aiassistant/
