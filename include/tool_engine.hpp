@@ -51,10 +51,16 @@ public:
 };
 
 // Factories for the v1 hands (implementations stay private to tool_engine.cpp).
+// `workspace` is LINA's private directory (relative paths + writes resolve
+// here); `home_root` is the read/write scope she is allowed to reach with
+// absolute paths (default "/home/server" — see main.cpp).
 std::shared_ptr<Tool> make_workspace_status_tool(const std::string& workspace);
-std::shared_ptr<Tool> make_file_read_tool(const std::string& workspace);
-std::shared_ptr<Tool> make_file_write_tool(const std::string& workspace);
-std::shared_ptr<Tool> make_file_list_tool(const std::string& workspace);
+std::shared_ptr<Tool> make_file_read_tool(const std::string& workspace,
+                                          const std::string& home_root);
+std::shared_ptr<Tool> make_file_write_tool(const std::string& workspace,
+                                           const std::string& home_root);
+std::shared_ptr<Tool> make_file_list_tool(const std::string& workspace,
+                                          const std::string& home_root);
 std::shared_ptr<Tool> make_terminal_run_tool();
 
 // Minimal, tolerant extraction of flat JSON string/number fields — no external

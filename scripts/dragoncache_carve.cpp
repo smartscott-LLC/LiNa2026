@@ -5,12 +5,10 @@
  *
  * Reserves huge pages, mounts hugetlbfs, and creates:
  *   /mnt/huge/lina_pool          — the IPC pool (header + rings + work areas)
- *   /mnt/huge/lina_model.gguf    — Qwen2-VL-2B, pinned (llama.cpp mmaps it)
- *   /mnt/huge/lina_mmproj.gguf   — the vision projector, pinned
  *
- * The models live OUTSIDE the pool so llama.cpp loads from real pinned huge
- * pages — zero page faults, never evicted. The pool carries the DragonMap
- * heartbeat + the TX/RX rings every spoke shares.
+ * Cloud-only runtime (v3): the local GGUF models are no longer carved onto
+ * hugetlbfs. The pool carries the DragonMap heartbeat + the TX/RX rings every
+ * spoke shares — a lean ~1 GiB carve inside the 5 GiB budget.
  *
  * Usage (root):
  *   dragoncache_carve             carve (default)
@@ -44,13 +42,9 @@ constexpr const char* kPoolPath        = "/mnt/huge/lina_pool";
 constexpr const char* kHugetlbfs       = "/mnt/huge";
 constexpr const char* kSysfs2M         = "/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages";
 constexpr const char* kSysfs2MFree     = "/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages";
-constexpr const char* kAddressMapFile  = "/home/server/Lina_cpx/.dragoncache_map";
-
-constexpr const char* kModelQwenSrc   = "/home/server/CLionProjects/LiNa2026/models/Qwen2-VL-2B-Instruct-Q8_0.gguf";
-constexpr const char* kModelMmprojSrc = "/home/server/CLionProjects/LiNa2026/models/mmproj-Qwen2-VL-2B-Instruct-f16.gguf";
+constexpr const char* kAddressMapFile  = "/home/server/LiNa2026/.dragoncache_map";
 
 constexpr uint64_t kHeadroomPages = 96;
-constexpr uint32_t kGgufMagic     = 0x46554747; // "GGUF" LE
 
 uint64_t file_size(const char* path) {
     struct stat st;
@@ -127,75 +121,6 @@ void apply_ownership(const char* path) {
     // keep root:root (already the owner) — nothing to do
 }
 
-// Creates a hugetlbfs file of `pages` 2M pages and copies `src` into it.
-bool place_model(const char* dst_path, const char* src_path, uint64_t pages,
-                 const char* label) {
-    const uint64_t placed = pages * PAGE_2M;
-    const uint64_t src_size = file_size(src_path);
-    if (src_size == 0) {
-        std::fprintf(stderr, "[-] %s missing or empty: %s\n", label, src_path);
-        return false;
-    }
-    if (src_size > placed) {
-        std::fprintf(stderr, "[-] %s (%llu B) exceeds %llu pages\n", label,
-                     static_cast<unsigned long long>(src_size),
-                     static_cast<unsigned long long>(pages));
-        return false;
-    }
-
-    // Recreate fresh each carve (like the pool) so the mode/owner are ours:
-    // models are 0644 read-only weights; O_TRUNC alone keeps the old mode.
-    unlink(dst_path);
-    int fd = open(dst_path, O_RDWR | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) {
-        std::fprintf(stderr, "[-] cannot create %s: %s\n", dst_path,
-                     std::strerror(errno));
-        return false;
-    }
-    if (ftruncate(fd, static_cast<off_t>(placed)) != 0) {
-        std::fprintf(stderr, "[-] ftruncate %s: %s\n", dst_path,
-                     std::strerror(errno));
-        close(fd);
-        return false;
-    }
-    void* map = mmap(nullptr, placed, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) {
-        std::fprintf(stderr, "[-] mmap %s: %s\n", dst_path,
-                     std::strerror(errno));
-        close(fd);
-        return false;
-    }
-
-    std::FILE* in = std::fopen(src_path, "rb");
-    if (!in) {
-        std::fprintf(stderr, "[-] cannot open %s\n", src_path);
-        munmap(map, placed);
-        close(fd);
-        return false;
-    }
-    char* dst = static_cast<char*>(map);
-    char buf[2 * 1024 * 1024];
-    uint64_t written = 0;
-    while (written < src_size) {
-        const size_t want = static_cast<size_t>(
-            std::min<uint64_t>(sizeof(buf), src_size - written));
-        const size_t got = std::fread(buf, 1, want, in);
-        if (got == 0) break;
-        std::memcpy(dst + written, buf, got);
-        written += got;
-    }
-    std::fclose(in);
-    msync(map, placed, MS_SYNC);
-    munmap(map, placed);
-    close(fd);
-    std::printf("[+] %s placed at %s (%llu MiB, %llu pages)\n", label,
-                dst_path,
-                static_cast<unsigned long long>(placed / 1024 / 1024),
-                static_cast<unsigned long long>(pages));
-    apply_ownership(dst_path);
-    return true;
-}
-
 // Zero a region of the pool (slot / ring sentinel).
 void zero_region(void* base, uint64_t offset, uint64_t size, const char* label) {
     std::memset(static_cast<char*>(base) + offset, 0, size);
@@ -230,8 +155,7 @@ void write_address_map() {
     out << "DRAGONCACHE_RX_RING_SIZE=" << RX_RING_SIZE << "\n";
     out << "DRAGONCACHE_WORK_AREA_OFFSET=" << MODULE_OFFSET + WORK_AREA_OFFSET << "\n";
     out << "DRAGONCACHE_WORK_AREA_SIZE=" << WORK_AREA_SIZE << "\n";
-    out << "DRAGONCACHE_MODEL_QWEN=" << MODEL_FILE_QWEN << "\n";
-    out << "DRAGONCACHE_MODEL_MMPROJ=" << MODEL_FILE_MMPROJ << "\n";
+    out << "DRAGONCACHE_MODEL_CARVE=disabled (cloud-only runtime)\n";
     out << "DRAGONCACHE_TOTAL_CARVE_PAGES=" << TOTAL_CARVE_PAGES << "\n";
     out.close();
     std::printf("[+] address map written to %s\n", kAddressMapFile);
@@ -294,16 +218,7 @@ int do_carve() {
     dragonmap_set_live(base);
     msync(base, sizeof(DragonMap), MS_SYNC);
 
-    // Models on their own hugetlbfs files.
-    if (!place_model(MODEL_FILE_QWEN, kModelQwenSrc, MODEL_QWEN_PAGES,
-                     "Qwen2-VL-2B")) {
-        return 1;
-    }
-    if (!place_model(MODEL_FILE_MMPROJ, kModelMmprojSrc, MODEL_MMPROJ_PAGES,
-                     "mmproj")) {
-        return 1;
-    }
-
+    // Cloud-only runtime: no model carve. The pool is the whole carve.
     write_address_map();
 
     if (mlock(base, TOTAL_POOL_SIZE) == 0) {
@@ -313,48 +228,16 @@ int do_carve() {
                     std::strerror(errno));
     }
 
-    std::printf("[+] DragonCache v2 active — pool %llu MiB + models %llu + "
-                "%llu = %llu pages (%llu MiB) live\n",
+    std::printf("[+] DragonCache v3 active — pool %llu MiB = %llu pages "
+                "(cloud-only, no model carve)\n",
                 static_cast<unsigned long long>(TOTAL_POOL_SIZE / 1024 / 1024),
-                static_cast<unsigned long long>(MODEL_QWEN_PAGES),
-                static_cast<unsigned long long>(MODEL_MMPROJ_PAGES),
-                static_cast<unsigned long long>(TOTAL_CARVE_PAGES),
-                static_cast<unsigned long long>(TOTAL_CARVE_PAGES * 2));
+                static_cast<unsigned long long>(TOTAL_CARVE_PAGES));
     return 0;
-}
-
-bool check_gguf(const char* path, const char* label) {
-    const uint64_t size = file_size(path);
-    if (size == 0) {
-        std::printf("  %-8s %s — MISSING\n", label, path);
-        return false;
-    }
-    std::FILE* in = std::fopen(path, "rb");
-    if (!in) {
-        std::printf("  %-8s %s — cannot open\n", label, path);
-        return false;
-    }
-    unsigned char magic[4] = {0, 0, 0, 0};
-    const size_t got = std::fread(magic, 1, 4, in);
-    std::fclose(in);
-    if (got != 4) {
-        std::printf("  %-8s %s — unreadable header\n", label, path);
-        return false;
-    }
-    const uint32_t m = static_cast<uint32_t>(magic[0])
-                     | (static_cast<uint32_t>(magic[1]) << 8)
-                     | (static_cast<uint32_t>(magic[2]) << 16)
-                     | (static_cast<uint32_t>(magic[3]) << 24);
-    const bool ok = (m == kGgufMagic);
-    std::printf("  %-8s %s — %s (%llu MiB)\n", label, path,
-                ok ? "GGUF ok" : "MAGIC MISMATCH",
-                static_cast<unsigned long long>(size / 1024 / 1024));
-    return ok;
 }
 
 int do_verify() {
     bool all_ok = true;
-    std::printf("── DragonCache Verify (v2) ──\n");
+    std::printf("── DragonCache Verify (v3, cloud-only) ──\n");
 
     const uint64_t pool_size = file_size(kPoolPath);
     std::printf("  Pool:     %s — %s (%llu MiB)\n", kPoolPath,
@@ -388,9 +271,6 @@ int do_verify() {
         all_ok = false;
     }
 
-    all_ok &= check_gguf(MODEL_FILE_QWEN, "Qwen");
-    all_ok &= check_gguf(MODEL_FILE_MMPROJ, "mmproj");
-
     // 2M huge page accounting — the pool we manage (sysfs, authoritative).
     const uint64_t huge_total = read_sysfs(kSysfs2M);
     const uint64_t huge_free  = read_sysfs(kSysfs2MFree);
@@ -406,13 +286,12 @@ int do_verify() {
 }
 
 int do_status() {
-    std::printf("── DragonCache Status (v2) ──\n");
+    std::printf("── DragonCache Status (v3, cloud-only) ──\n");
     const uint64_t pool_size = file_size(kPoolPath);
     std::printf("  Pool:     %s (%llu MiB)%s\n", kPoolPath,
                 static_cast<unsigned long long>(pool_size / 1024 / 1024),
                 pool_size ? "" : " — NOT PRESENT");
-    check_gguf(MODEL_FILE_QWEN, "Qwen");
-    check_gguf(MODEL_FILE_MMPROJ, "mmproj");
+    std::printf("  Model carve: disabled (cloud-only runtime)\n");
     std::printf("  hugetlbfs: %s\n", is_mounted(kHugetlbfs) ? "mounted"
                                                             : "NOT MOUNTED");
     // 2M huge page accounting — the pool we manage (sysfs, authoritative).
@@ -434,7 +313,7 @@ int do_release() {
         return 1;
     }
     bool changed = false;
-    for (const char* path : {kPoolPath, MODEL_FILE_QWEN, MODEL_FILE_MMPROJ}) {
+    for (const char* path : {kPoolPath}) {
         if (unlink(path) == 0) {
             std::printf("[+] released %s\n", path);
             changed = true;

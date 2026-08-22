@@ -10,10 +10,11 @@
 //  regions. The DragonMap at offset 0 is the heartbeat — one atomic cache
 //  line that makes every spoke state-aware.
 //
-//  v2 layout (LINA Core Substrate, 2026-08-18): the models moved OUT of the
-//  pool into standalone hugetlbfs files (/mnt/huge/lina_model.gguf,
-//  /mnt/huge/lina_mmproj.gguf) so llama.cpp mmaps real pinned huge pages.
-//  The pool carries only the header + rings + work areas — lean, ~1 GiB.
+//  v3 layout (cloud-only runtime, 2026-08-21): local GGUF model inference is
+//  offline, so the model files are NO longer carved onto hugetlbfs. The pool
+//  carries only the header + rings + work areas — a lean ~1 GiB core, well
+//  inside the 5 GiB carve budget. Edge inference can be re-enabled later by
+//  re-adding model pages; the spoke/ring contract below is unchanged.
 //
 //  The DragonCache is not a pipeline. It is a hub-and-spoke architecture
 //  where every spoke reads the same header and knows the state of every
@@ -23,17 +24,13 @@
 // ── Page size ──────────────────────────────────────────────────────────────
 constexpr uint64_t PAGE_2M = 2ULL * 1024 * 1024;
 
-// ── Pool layout (v2) ───────────────────────────────────────────────────────
+// ── Pool layout (v3) ───────────────────────────────────────────────────────
 //   Region        Offset     Size       Contents
 //   ──────        ──────     ────       ────────
 //   Header        0          16 MiB     DragonMap heartbeat + spare
 //   Chamber A     16 MiB   1024 MiB     Module states, TX/RX ring, work areas
 //   ──────        ──────     ────       ────────
 //   Total       1040 MiB = 520 × 2M huge pages (~1.02 GiB)
-//
-//   Models live OUTSIDE the pool, on their own hugetlbfs files:
-//     /mnt/huge/lina_model.gguf   (Qwen2-VL-2B, 607 pages)
-//     /mnt/huge/lina_mmproj.gguf  (vision projector, 635 pages)
 // ═══════════════════════════════════════════════════════════════════════════
 
 // ── Header region ──────────────────────────────────────────────────────────
@@ -75,16 +72,15 @@ constexpr uint64_t RX_RING_SIZE   = 256ULL * 1024 * 1024;           // 256 MiB
 constexpr uint64_t WORK_AREA_OFFSET = RX_RING_OFFSET + RX_RING_SIZE;
 constexpr uint64_t WORK_AREA_SIZE   = MODULE_SIZE - WORK_AREA_OFFSET;
 
-// ── Model files (v2 — outside the pool, on hugetlbfs) ──────────────────────
-constexpr const char* MODEL_FILE_QWEN   = "/mnt/huge/lina_model.gguf";
-constexpr const char* MODEL_FILE_MMPROJ = "/mnt/huge/lina_mmproj.gguf";
-constexpr uint64_t    MODEL_QWEN_PAGES  = 820;   // 1,640 MiB (Q8_0, file is ~1.6 GiB)
-constexpr uint64_t    MODEL_MMPROJ_PAGES = 666;  // 1,332 MiB (f16, file is ~1.3 GiB)
+// ── Model carve (legacy, disabled in the cloud-only runtime) ───────────────
+// v2 pinned the local GGUF models to their own hugetlbfs files
+// (/mnt/huge/lina_model.gguf, /mnt/huge/lina_mmproj.gguf). That carve is
+// retired; re-enable edge inference later by re-adding model pages to
+// TOTAL_CARVE_PAGES and the place_model() calls in dragoncache_carve.cpp.
 
-// ── Total carve (pool + models) ─────────────────────────────────────────────
+// ── Total carve (pool only — fits the 5 GiB budget) ────────────────────────
 constexpr uint64_t TOTAL_POOL_SIZE = 1040ULL * 1024 * 1024;   // 1040 MiB = 520 pages
-constexpr uint64_t TOTAL_CARVE_PAGES =
-    (TOTAL_POOL_SIZE / PAGE_2M) + MODEL_QWEN_PAGES + MODEL_MMPROJ_PAGES; // 1762
+constexpr uint64_t TOTAL_CARVE_PAGES = TOTAL_POOL_SIZE / PAGE_2M; // 520 pages (~1.02 GiB)
 
 // ── Spoke health bits ──────────────────────────────────────────────────────
 // Each spoke sets its bit in DragonMap.spoke_health when it comes online

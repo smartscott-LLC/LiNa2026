@@ -40,13 +40,41 @@ std::string truncate(const std::string& text, size_t limit = kSummaryLimit) {
            + std::to_string(text.size() - limit) + " bytes more]";
 }
 
-// Paths: absolute paths are used as-is; relative paths resolve into the
-// workspace. No restriction logic — she owns the machine (D-040).
-std::string resolve_path(const std::string& workspace, const std::string& path) {
+// Paths: relative paths resolve into the workspace; absolute paths must stay
+// inside the allowed home scope. The approval engine and this containment are
+// the only boundary logic (D-040) — the scope keeps her hands inside the
+// machine she owns and prevents `..`/absolute escapes from writing anywhere.
+namespace {
+
+bool path_within(const fs::path& child, const fs::path& root) {
+    // child and root are absolute. child is within root iff its normalized
+    // components begin with root's normalized components.
+    const fs::path n_child = child.lexically_normal();
+    const fs::path n_root  = root.lexically_normal();
+    auto itc = n_child.begin();
+    auto itr = n_root.begin();
+    while (itr != n_root.end()) {
+        if (itc == n_child.end() || *itc != *itr) return false;
+        ++itc;
+        ++itr;
+    }
+    return true;
+}
+
+} // namespace (path_within helper)
+
+std::string resolve_path(const std::string& workspace,
+                         const std::string& home_root,
+                         const std::string& path) {
     if (path.empty()) return workspace;
+
     fs::path p(path);
-    if (p.is_absolute()) return p.string();
-    return (fs::path(workspace) / p).string();
+    fs::path abs = p.is_absolute() ? p : (fs::path(workspace) / p);
+
+    fs::path home(home_root.empty() ? "/" : home_root);
+    // Containment check against the allowed scope.
+    if (!path_within(abs, home)) return "";
+    return abs.lexically_normal().string();
 }
 
 // Runs a shell command, capturing combined stdout+stderr. Blocks up to
@@ -171,12 +199,12 @@ private:
 
 class FileReadTool : public Tool {
 public:
-    explicit FileReadTool(std::string workspace)
-        : workspace_(std::move(workspace)) {}
+    FileReadTool(std::string workspace, std::string home_root)
+        : workspace_(std::move(workspace)), home_root_(std::move(home_root)) {}
 
     std::string name() const override { return "file.read"; }
     std::string description() const override {
-        return "Read a text file. args: {\"path\": \"<absolute or "
+        return "Read a text file. args: {\"path\": \"<absolute within scope or "
                "workspace-relative>\"}.";
     }
     ToolResult run(const std::string& args) override {
@@ -187,7 +215,12 @@ public:
             result.exit_code = 1;
             return result;
         }
-        const std::string path = resolve_path(workspace_, raw_path);
+        const std::string path = resolve_path(workspace_, home_root_, raw_path);
+        if (path.empty()) {
+            result.error = "path outside allowed scope";
+            result.exit_code = 1;
+            return result;
+        }
         if (fs::is_directory(path)) {
             result.error = "is a directory: " + path;
             result.exit_code = 1;
@@ -209,12 +242,13 @@ public:
 
 private:
     std::string workspace_;
+    std::string home_root_;
 };
 
 class FileWriteTool : public Tool {
 public:
-    explicit FileWriteTool(std::string workspace)
-        : workspace_(std::move(workspace)) {}
+    FileWriteTool(std::string workspace, std::string home_root)
+        : workspace_(std::move(workspace)), home_root_(std::move(home_root)) {}
 
     std::string name() const override { return "file.write"; }
     std::string description() const override {
@@ -229,7 +263,12 @@ public:
             result.exit_code = 1;
             return result;
         }
-        const std::string path = resolve_path(workspace_, raw_path);
+        const std::string path = resolve_path(workspace_, home_root_, raw_path);
+        if (path.empty()) {
+            result.error = "path outside allowed scope";
+            result.exit_code = 1;
+            return result;
+        }
         const std::string content = json_string(args, "content");
         try {
             fs::create_directories(fs::path(path).parent_path());
@@ -255,12 +294,13 @@ public:
 
 private:
     std::string workspace_;
+    std::string home_root_;
 };
 
 class FileListTool : public Tool {
 public:
-    explicit FileListTool(std::string workspace)
-        : workspace_(std::move(workspace)) {}
+    FileListTool(std::string workspace, std::string home_root)
+        : workspace_(std::move(workspace)), home_root_(std::move(home_root)) {}
 
     std::string name() const override { return "file.list"; }
     std::string description() const override {
@@ -268,9 +308,14 @@ public:
                "the workspace>\"}.";
     }
     ToolResult run(const std::string& args) override {
-        ToolResult result;
-        const std::string dir =
-            resolve_path(workspace_, json_string(args, "path"));
+        const std::string raw = json_string(args, "path");
+        const std::string dir = resolve_path(workspace_, home_root_, raw);
+        if (dir.empty()) {
+            ToolResult result;
+            result.error = "path outside allowed scope";
+            result.exit_code = 1;
+            return result;
+        }
         try {
             std::ostringstream ss;
             size_t count = 0;
@@ -280,20 +325,24 @@ public:
                    << it->path().filename().string() << "\n";
                 ++count;
             }
+            ToolResult result;
             result.ok = true;
             result.exit_code = 0;
             result.output = ss.str() + "(" + std::to_string(count)
                             + " entries in " + dir + ")";
             result.summary = truncate(result.output);
+            return result;
         } catch (const fs::filesystem_error& e) {
+            ToolResult result;
             result.error = e.what();
             result.exit_code = 1;
+            return result;
         }
-        return result;
     }
 
 private:
     std::string workspace_;
+    std::string home_root_;
 };
 
 class TerminalRunTool : public Tool {
@@ -431,16 +480,19 @@ std::shared_ptr<Tool> make_workspace_status_tool(const std::string& workspace) {
     return std::make_shared<WorkspaceStatusTool>(workspace);
 }
 
-std::shared_ptr<Tool> make_file_read_tool(const std::string& workspace) {
-    return std::make_shared<FileReadTool>(workspace);
+std::shared_ptr<Tool> make_file_read_tool(const std::string& workspace,
+                                          const std::string& home_root) {
+    return std::make_shared<FileReadTool>(workspace, home_root);
 }
 
-std::shared_ptr<Tool> make_file_write_tool(const std::string& workspace) {
-    return std::make_shared<FileWriteTool>(workspace);
+std::shared_ptr<Tool> make_file_write_tool(const std::string& workspace,
+                                           const std::string& home_root) {
+    return std::make_shared<FileWriteTool>(workspace, home_root);
 }
 
-std::shared_ptr<Tool> make_file_list_tool(const std::string& workspace) {
-    return std::make_shared<FileListTool>(workspace);
+std::shared_ptr<Tool> make_file_list_tool(const std::string& workspace,
+                                          const std::string& home_root) {
+    return std::make_shared<FileListTool>(workspace, home_root);
 }
 
 std::shared_ptr<Tool> make_terminal_run_tool() {

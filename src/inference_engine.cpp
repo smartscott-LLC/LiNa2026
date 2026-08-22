@@ -74,6 +74,7 @@ void InferenceEngine::set_cloud_fallback(const CloudFallbackConfig& config) {
 }
 
 InferenceResult InferenceEngine::generate(const std::string& prompt) {
+    std::lock_guard<std::mutex> lock(mutex_);
     auto start = std::chrono::high_resolution_clock::now();
 
     if (loaded_) {
@@ -116,7 +117,6 @@ std::string InferenceEngine::generate_local(const std::string& prompt) {
     }
 
     const auto* vocab = llama_model_get_vocab(model_);
-    const int n_vocab = llama_vocab_n_tokens(vocab);
     const bool add_bos = true;
 
     // Tokenize the prompt
@@ -233,6 +233,7 @@ std::string InferenceEngine::generate_cloud(const std::string& prompt) {
 
 InferenceResult InferenceEngine::generate_chat(
     const std::vector<ApiMessage>& messages) {
+    std::lock_guard<std::mutex> lock(mutex_);
     auto start = std::chrono::high_resolution_clock::now();
 
     // Cloud-only path for now (local model offline)

@@ -7,6 +7,8 @@
 #include <chrono>
 #include <mutex>
 
+#include "approval_center.hpp"
+
 struct GLFWwindow;
 
 namespace lina {
@@ -27,6 +29,7 @@ struct ChatMessage {
     std::string sender;  // "LINA" or "User"
     std::string text;
     std::chrono::system_clock::time_point timestamp;
+    uint64_t seq = 0;    // stable per-message id (for ImGui widget IDs)
 };
 
 struct TelemetryData {
@@ -46,6 +49,25 @@ struct TestResult {
     std::string output;
     double duration_ms;
 };
+
+// Editable inference settings surfaced by the Configuration panel.
+struct RuntimeConfigEdit {
+    std::string api_url;
+    std::string api_key;
+    std::string api_model;
+    float temperature = 0.7f;
+    int max_tokens = 512;
+};
+
+using ConfigApplyFn = std::function<void(const RuntimeConfigEdit&)>;
+
+// Continuous-turn (ghost-chain) runtime settings editable from the center.
+struct ChainEdit {
+    bool enabled = false;
+    int max_chains = 50;
+    int interval_seconds = 150;
+};
+using ChainApplyFn = std::function<void(const ChainEdit&)>;
 
 class CommandCenter {
 public:
@@ -67,6 +89,18 @@ public:
     void set_lina_log_handler(LogFn fn);
     void set_sys_log_handler(LogFn fn);
 
+    // Bind the tool approval broker so the Auto-Approve panel can set the
+    // policy and surface per-call prompts (Ask mode).
+    void set_approval_center(lina::tools::ApprovalCenter* ac);
+
+    // Bind a handler that commits the Configuration panel's edits to the
+    // live inference engine (cloud endpoint/key/model + generation params).
+    void set_config_apply_handler(ConfigApplyFn fn);
+
+    // Bind a handler that applies the Continuous-Turn (ghost-chain) edits
+    // (enable/disable + max chains + interval) to the live chain.
+    void set_chain_apply_handler(ChainApplyFn fn);
+
     // Status data (set from main loop)
     void set_status(const std::string& key, const std::string& value, bool ok);
 
@@ -84,6 +118,7 @@ private:
     void render_chat_panel();
     void render_polytope_panel();
     void render_config_panel();
+    void render_approval_panel();
     void render_tests_panel();
     void render_lina_logs_panel();
     void render_sys_logs_panel();
@@ -95,6 +130,7 @@ private:
     std::deque<ChatMessage> chat_history_;
     char chat_input_[2048] = "";
     bool chat_scroll_bottom_ = true;
+    uint64_t chat_msg_seq_ = 0;
     ChatFn chat_handler_;
 
     // Test state
@@ -119,6 +155,15 @@ private:
     };
     std::vector<StatusItem> status_items_;
     std::mutex status_mutex_;
+
+    // Tool approval broker (owned by main.cpp; the panel only drives it).
+    lina::tools::ApprovalCenter* approval_center_ = nullptr;
+
+    // Configuration apply handler (owned by main.cpp).
+    ConfigApplyFn config_apply_handler_;
+
+    // Continuous-turn apply handler (owned by main.cpp).
+    ChainApplyFn chain_apply_handler_;
 
     // Session tracking
     std::chrono::steady_clock::time_point session_start_;

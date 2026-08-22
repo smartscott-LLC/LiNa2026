@@ -7,7 +7,14 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="$SCRIPT_DIR/cmake-build-debug"
+# Prefer the optimized release build; fall back to debug if only that exists.
+if [ -f "$SCRIPT_DIR/cmake-build-release/lina_core" ]; then
+    BUILD_DIR="$SCRIPT_DIR/cmake-build-release"
+elif [ -f "$SCRIPT_DIR/cmake-build-debug/lina_core" ]; then
+    BUILD_DIR="$SCRIPT_DIR/cmake-build-debug"
+else
+    BUILD_DIR="$SCRIPT_DIR/cmake-build-release"
+fi
 LINA_BIN="$BUILD_DIR/lina_core"
 CARVE_BIN="$BUILD_DIR/dragoncache_carve"
 

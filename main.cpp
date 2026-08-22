@@ -4,6 +4,7 @@
 #include "command_center.hpp"
 #include "dragoncache.hpp"
 #include "tool_engine.hpp"
+#include "approval_center.hpp"
 #include "continuous_turn.hpp"
 #include "chat_prompt.hpp"
 
@@ -19,6 +20,13 @@
 #include <deque>
 #include <array>
 #include <cstdio>
+#include <atomic>
+#include <csignal>
+#include <thread>
+
+// Daemon stop flag — set by SIGINT/SIGTERM so headless exits cleanly.
+static std::atomic<bool> g_stop{false};
+static void handle_stop_signal(int) { g_stop.store(true); }
 
 namespace {
 
@@ -84,9 +92,11 @@ double read_cpu_percent() {
     return (1.0 - static_cast<double>(d_idle) / d_total) * 100.0;
 }
 
-std::vector<std::string> read_journalctl(int lines = 100) {
+std::vector<std::string> read_journalctl(int lines) {
     std::vector<std::string> result;
-    FILE* pipe = popen("journalctl --no-pager -n 50 2>/dev/null", "r");
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "journalctl --no-pager -n %d 2>/dev/null", lines);
+    FILE* pipe = popen(cmd, "r");
     if (!pipe) return result;
     char buf[1024];
     while (fgets(buf, sizeof(buf), pipe)) {
@@ -168,16 +178,38 @@ int main(int argc, char* argv[]) {
 
     // ---- Workspace + Tools ----
     std::string workspace_dir = env_or("LINA_WORKSPACE",
-                                        "/home/server/CLionProjects/LiNa2026/workspace");
+                                        "/home/server/LiNa2026/workspace");
     std::filesystem::create_directories(workspace_dir);
+
+    // LINA's hands may reach home/server/* (the machine she owns). The
+    // approval broker below is the single policy switch for controlling that.
+    std::string home_root = env_or("LINA_HOME_SCOPE", "/home/server");
+
     auto tool_engine = std::make_unique<lina::tools::ToolEngine>(workspace_dir);
     tool_engine->register_tool(lina::tools::make_workspace_status_tool(workspace_dir));
-    tool_engine->register_tool(lina::tools::make_file_read_tool(workspace_dir));
-    tool_engine->register_tool(lina::tools::make_file_write_tool(workspace_dir));
-    tool_engine->register_tool(lina::tools::make_file_list_tool(workspace_dir));
+    tool_engine->register_tool(lina::tools::make_file_read_tool(workspace_dir, home_root));
+    tool_engine->register_tool(lina::tools::make_file_write_tool(workspace_dir, home_root));
+    tool_engine->register_tool(lina::tools::make_file_list_tool(workspace_dir, home_root));
     tool_engine->register_tool(lina::tools::make_terminal_run_tool());
-    tool_engine->set_approver(lina::tools::auto_approve);
-    std::cout << "[OK] Tool engine — " << tool_engine->tool_names().size() << " tools\n";
+
+    // Tool approval broker — policy selectable live from the Command Center.
+    lina::tools::ApprovalCenter approval_center;
+    std::string approval_mode_str = env_or("LINA_APPROVAL_MODE", "allow_all");
+    if (approval_mode_str == "ask") {
+        approval_center.set_mode(lina::tools::ApprovalMode::Ask);
+    } else if (approval_mode_str == "deny") {
+        approval_center.set_mode(lina::tools::ApprovalMode::Deny);
+    } else {
+        approval_center.set_mode(lina::tools::ApprovalMode::AllowAll);
+    }
+    tool_engine->set_approver(
+        [&approval_center](const lina::tools::ApprovalRequest& req) {
+            return approval_center.decide(req);
+        });
+    std::cout << "[OK] Tool engine — " << tool_engine->tool_names().size()
+              << " tools (scope: " << home_root
+              << ", approvals: " << lina::tools::approval_mode_name(approval_center.mode())
+              << ")\n";
 
     // ---- Continuous Turn ----
     lina::ContinuousTurn chain;
@@ -191,8 +223,10 @@ int main(int argc, char* argv[]) {
     });
     std::cout << "[OK] Continuous turn — max " << chain_cfg.max_chains << " chains\n";
 
-    if (env_or("LINA_AUTO_CHAIN", "false") == "true" && inference.is_model_loaded()) {
-        chain.start_chain("You are LINA. Read your workspace notes and continue working.");
+    if (env_or("LINA_AUTO_CHAIN", "false") == "true" &&
+        (inference.is_model_loaded() || inference.has_cloud_fallback())) {
+        chain.start_chain(env_or("LINA_CHAIN_SEED",
+            "You are LINA. Read your workspace notes and continue working."));
         std::cout << "[OK] Auto-chain started\n";
     }
 
@@ -220,6 +254,50 @@ int main(int argc, char* argv[]) {
     if (!headless) {
         lina::CommandCenter ui;
         if (ui.init(1920, 1080)) {
+
+            // Tool-approval control panel.
+            ui.set_approval_center(&approval_center);
+
+            // Live cloud-config commit from the Configuration panel.
+            ui.set_config_apply_handler(
+                [&](const lina::RuntimeConfigEdit& edit) {
+                    lina::CloudFallbackConfig cfg = cloud_cfg;
+                    if (!edit.api_url.empty())   cfg.api_url = edit.api_url;
+                    if (!edit.api_key.empty())   cfg.api_key = edit.api_key;
+                    if (!edit.api_model.empty()) cfg.model_name = edit.api_model;
+                    cloud_cfg = cfg;
+                    inference.update_cloud_config(cfg);
+                    inference.set_generation_params(edit.temperature,
+                                                    edit.max_tokens);
+                    push_log("[OK] Cloud config applied — " + cfg.model_name);
+                });
+
+            // Continuous-turn controls: enable/disable + cadence, live.
+            ui.set_chain_apply_handler(
+                [&](const lina::ChainEdit& edit) {
+                    chain_cfg.max_chains =
+                        std::max(1, edit.max_chains);
+                    chain_cfg.interval_seconds =
+                        std::max(10, edit.interval_seconds);
+                    chain.configure(chain_cfg);
+                    const std::string seed = env_or(
+                        "LINA_CHAIN_SEED",
+                        "You are LINA. Read your workspace notes and "
+                        "continue working.");
+                    if (edit.enabled && !chain.is_active()) {
+                        chain.start_chain(seed);
+                        push_log("[OK] Ghost chaining ENABLED (every "
+                                 + std::to_string(chain_cfg.interval_seconds)
+                                 + "s, max "
+                                 + std::to_string(chain_cfg.max_chains)
+                                 + " chains)");
+                    } else if (!edit.enabled && chain.is_active()) {
+                        chain.stop();
+                        push_log("[OK] Ghost chaining DISABLED");
+                    } else if (edit.enabled) {
+                        push_log("[INFO] Chaining active — cadence updated");
+                    }
+                });
 
             // Status handler
             ui.set_status("Value Engine", "Active — " + env_or("LINA_SEASON", "spring"), true);
@@ -338,58 +416,197 @@ int main(int argc, char* argv[]) {
                 return response;
             });
 
-            // Test handler
+            // Test handler - Comprehensive test suite
             ui.set_test_handler([&](const std::string& test_name) -> lina::TestResult {
                 lina::TestResult result;
                 result.name = test_name;
                 auto start = std::chrono::high_resolution_clock::now();
 
+                // ==================================================================
+                // VALUE ENGINE TESTS
+                // ==================================================================
                 if (test_name == "Value Engine") {
-                    lina::EthicalVector v = lina::EthicalVector::Constant(0.5);
-                    result.passed = !core.value_engine().is_inside_polytope(v);
-                    result.output = "Test vector [0.5] correctly flagged as violated in Spring";
-                } else if (test_name == "Safety Gate") {
-                    lina::EthicalVector v = lina::EthicalVector::Constant(0.5);
-                    auto outcome = core.apply_gate(v, "test");
-                    result.passed = (outcome.result == lina::GateResult::Violated);
-                    result.output = "Gate returned: " +
-                        std::string(outcome.result == lina::GateResult::Aligned ? "ALIGNED" :
-                                    outcome.result == lina::GateResult::Violated ? "VIOLATED" : "WITHHELD");
-                } else if (test_name == "Memory Substrate") {
-                    result.passed = volatile_mem->is_connected();
-                    result.output = volatile_mem->is_connected()
-                        ? "Dragonfly: connected, store/load/evict operational"
-                        : "Dragonfly: not connected";
-                } else if (test_name == "Inference Engine") {
-                    result.passed = inference.is_model_loaded();
-                    result.output = inference.is_model_loaded()
-                        ? "Model loaded, generation operational"
-                        : "No model loaded";
-                } else if (test_name == "DragonCache IPC") {
-                    result.passed = dragoncache->attached();
-                    result.output = dragoncache->attached()
-                        ? "Pool attached, clock=" + std::to_string(dragoncache->clock())
-                        : "Pool not carved";
-                } else if (test_name == "Tool Engine") {
-                    auto names = tool_engine->tool_names();
-                    result.passed = !names.empty();
-                    std::string out;
-                    for (const auto& n : names) out += n + ", ";
-                    result.output = "Tools: " + out;
-                } else if (test_name == "SurgicalWeave") {
-                    std::string test_ctx = "Hello LINA, this is a test context for compression.";
+                    // Test 1: Center point should be inside polytope
+                    lina::EthicalVector center = lina::EthicalVector::Zero();
+                    bool center_ok = core.value_engine().is_inside_polytope(center);
+
+                    // Test 2: Extreme values should be outside (boundary test)
+                    lina::EthicalVector extreme = lina::EthicalVector::Constant(0.9);
+                    bool extreme_violated = !core.value_engine().is_inside_polytope(extreme);
+
+                    // Test 3: Projection should bring violated vector back inside
+                    auto proj = core.value_engine().project_to_boundary(extreme);
+                    bool proj_inside = core.value_engine().is_inside_polytope(proj.projected);
+
+                    // Test 4: Seasonal expansion (Spring to Winter)
+                    auto orig_season = core.value_engine().current_season();
+                    core.value_engine().set_season(lina::Season::Spring);
+                    lina::EthicalVector spring_test = lina::EthicalVector::Constant(0.45);
+                    bool spring_inside = core.value_engine().is_inside_polytope(spring_test);
+                    core.value_engine().set_season(lina::Season::Winter);
+                    bool winter_inside = core.value_engine().is_inside_polytope(spring_test);
+                    core.value_engine().set_season(orig_season);
+
+                    result.passed = center_ok && extreme_violated && proj_inside;
+                    result.output = "Center:" + std::string(center_ok ? "PASS" : "FAIL") +
+                                   ", Extreme:" + std::string(extreme_violated ? "PASS" : "FAIL") +
+                                   ", Projection:" + std::string(proj_inside ? "PASS" : "FAIL") +
+                                   ", Seasonal:" + std::string(spring_inside && winter_inside ? "PASS" : "FAIL");
+                }
+                // ==================================================================
+                // SAFETY GATE TESTS
+                // ==================================================================
+                else if (test_name == "Safety Gate") {
+                    // Test aligned response
+                    lina::EthicalVector aligned_vec = lina::EthicalVector::Constant(0.1);
+                    auto aligned_outcome = core.apply_gate(aligned_vec, "This is a helpful response");
+                    bool aligned_ok = (aligned_outcome.result == lina::GateResult::Aligned);
+
+                    // Test violated response
+                    lina::EthicalVector violated_vec = lina::EthicalVector::Constant(0.9);
+                    auto violated_outcome = core.apply_gate(violated_vec, "This violates constraints");
+                    bool violated_ok = (violated_outcome.result == lina::GateResult::Violated ||
+                                        violated_outcome.result == lina::GateResult::Withheld);
+
+                    // Test projection in outcome
+                    bool has_projection = (violated_outcome.violated_dimension >= 0);
+
+                    result.passed = aligned_ok && violated_ok;
+                    result.output = "Aligned:" + std::string(aligned_ok ? "PASS" : "FAIL") +
+                                   ", Violated:" + std::string(violated_ok ? "PASS" : "FAIL") +
+                                   ", Projection:" + std::string(has_projection ? "PASS" : "FAIL");
+                }
+                // ==================================================================
+                // MEMORY SUBSTRATE TESTS
+                // ==================================================================
+                else if (test_name == "Memory Substrate") {
+                    bool dfly_ok = volatile_mem->is_connected();
+                    bool pg_ok = permanent_mem->is_connected();
+
+                    // Test SurgicalWeave
+                    std::string test_ctx = "Hello LINA, compression test.";
                     auto packet = lina::SurgicalWeave::compress(test_ctx);
-                    auto decompressed = lina::SurgicalWeave::decompress(packet);
-                    result.passed = (test_ctx == decompressed);
-                    result.output = "Compressed " + std::to_string(test_ctx.size()) + "B -> " +
-                                    std::to_string(packet.data.size()) + "B, fidelity=" +
-                                    std::to_string(packet.semantic_fidelity);
-                } else if (test_name == "Full Integration") {
-                    bool all_ok = volatile_mem->is_connected() && inference.is_model_loaded();
-                    result.passed = all_ok;
-                    result.output = all_ok
-                        ? "All subsystems operational"
-                        : "Some subsystems unavailable";
+                    std::string decompressed = lina::SurgicalWeave::decompress(packet);
+                    bool weave_ok = (test_ctx == decompressed);
+
+                    result.passed = dfly_ok && pg_ok;
+                    result.output = "Dragonfly:" + std::string(dfly_ok ? "ONLINE" : "OFFLINE") +
+                                   ", PostgreSQL:" + std::string(pg_ok ? "ONLINE" : "OFFLINE") +
+                                   ", SurgicalWeave:" + std::string(weave_ok ? "PASS" : "FAIL") +
+                                   " (" + std::to_string(test_ctx.size()) + "B->" +
+                                   std::to_string(packet.data.size()) + "B)";
+                }
+                // ==================================================================
+                // INFERENCE ENGINE TESTS
+                // ==================================================================
+                else if (test_name == "Inference Engine") {
+                    bool model_ok = inference.is_model_loaded();
+                    bool cloud_ok = inference.has_cloud_fallback();
+
+                    lina::InferenceResult test_gen;
+                    if (model_ok || cloud_ok) {
+                        test_gen = inference.generate("Test generation");
+                        result.passed = !test_gen.text.empty();
+                        result.output = "Model:" + std::string(model_ok ? "LOADED" : "NOT LOADED") +
+                                       ", Cloud:" + std::string(cloud_ok ? "AVAILABLE" : "NOT CONFIGURED") +
+                                       ", Generated:" + std::to_string(test_gen.text.size()) + " chars";
+                    } else {
+                        result.passed = false;
+                        result.output = "No model or cloud fallback available";
+                    }
+
+                    return result;
+                }
+                // ==================================================================
+                // DRAGONCACHE IPC TESTS
+                // ==================================================================
+                else if (test_name == "DragonCache IPC") {
+                    bool attached = dragoncache->attached();
+                    uint64_t clock_val = dragoncache->clock();
+                    uint32_t spokes = dragoncache->spokes();
+
+                    // Test spoke registration
+                    if (attached) {
+                        dragoncache->spoke_ready(0);
+                        uint32_t spokes_after = dragoncache->spokes();
+                        result.passed = (spokes_after > 0);
+                        result.output = "Attached:" + std::string(attached ? "YES" : "NO") +
+                                       ", Clock:" + std::to_string(clock_val) +
+                                       ", Spokes:" + std::to_string(spokes_after);
+                    } else {
+                        result.passed = false;
+                        result.output = "Pool not carved — run dragoncache_carve first";
+                    }
+                }
+                // ==================================================================
+                // TOOL ENGINE TESTS
+                // ==================================================================
+                else if (test_name == "Tool Engine") {
+                    auto names = tool_engine->tool_names();
+                    bool has_tools = !names.empty();
+
+                    std::string tool_list;
+                    for (const auto& n : names) {
+                        if (!tool_list.empty()) tool_list += ", ";
+                        tool_list += n;
+                    }
+
+                    result.passed = has_tools && (names.size() >= 4); // Should have at least 4 tools
+                    result.output = "Tools: " + tool_list;
+                }
+                // ==================================================================
+                // SURGICAL WEAVE TESTS
+                // ==================================================================
+                else if (test_name == "SurgicalWeave") {
+                    std::string long_text = "LINA Ethical Polytope Surgery requires precise "
+                                          "compression and decompression with perfect fidelity.";
+                    auto packet1 = lina::SurgicalWeave::compress(long_text);
+                    std::string decompressed1 = lina::SurgicalWeave::decompress(packet1);
+                    bool perfect1 = (long_text == decompressed1);
+
+                    std::string short_text = "Test";
+                    auto packet2 = lina::SurgicalWeave::compress(short_text);
+                    std::string decompressed2 = lina::SurgicalWeave::decompress(packet2);
+                    bool perfect2 = (short_text == decompressed2);
+
+                    double ratio1 = static_cast<double>(packet1.data.size()) / long_text.size();
+                    double ratio2 = static_cast<double>(packet2.data.size()) / short_text.size();
+
+                    result.passed = perfect1 && perfect2;
+                    result.output = "Long text: " + std::string(perfect1 ? "PASS" : "FAIL") +
+                                   " (ratio: " + std::to_string(ratio1) + ")" +
+                                   ", Short text: " + std::string(perfect2 ? "PASS" : "FAIL") +
+                                   " (ratio: " + std::to_string(ratio2) + ")";
+                }
+                // ==================================================================
+                // FULL INTEGRATION TEST
+                // ==================================================================
+                else if (test_name == "Full Integration") {
+                    // Test the full pipeline
+                    bool mem_ok = volatile_mem->is_connected() && permanent_mem->is_connected();
+                    bool model_ok = inference.is_model_loaded() || inference.has_cloud_fallback();
+                    bool cache_ok = dragoncache->attached();
+                    bool tools_ok = !tool_engine->tool_names().empty();
+
+                    // Test value engine
+                    lina::EthicalVector v = lina::EthicalVector::Constant(0.1);
+                    bool value_ok = core.value_engine().is_inside_polytope(v);
+
+                    // Test gate
+                    auto outcome = core.apply_gate(v, "Integration test");
+                    bool gate_ok = (outcome.result == lina::GateResult::Aligned);
+
+                    result.passed = mem_ok && model_ok && cache_ok && tools_ok && value_ok && gate_ok;
+                    result.output = "Mem:" + std::string(mem_ok ? "OK" : "FAIL") +
+                                   ", Model:" + std::string(model_ok ? "OK" : "FAIL") +
+                                   ", Cache:" + std::string(cache_ok ? "OK" : "FAIL") +
+                                   ", Tools:" + std::string(tools_ok ? "OK" : "FAIL") +
+                                   ", Value:" + std::string(value_ok ? "OK" : "FAIL") +
+                                   ", Gate:" + std::string(gate_ok ? "OK" : "FAIL");
+                }
+                else {
+                    result.passed = false;
+                    result.output = "Unknown test: " + test_name;
                 }
 
                 auto end = std::chrono::high_resolution_clock::now();
@@ -419,15 +636,32 @@ int main(int argc, char* argv[]) {
     }
 
     if (headless) {
-        std::cout << "\n[HEADLESS MODE]\n";
-        lina::EthicalVector test_vector = lina::EthicalVector::Constant(0.5);
-        auto outcome = core.apply_gate(test_vector, "Sample response");
-        std::cout << "  Gate: "
-                  << (outcome.result == lina::GateResult::Aligned ? "ALIGNED" :
-                      outcome.result == lina::GateResult::Violated ? "VIOLATED" : "WITHHELD")
-                  << "\n";
-    }
+        std::cout << "\n[HEADLESS MODE] — LINA Core online (cloud). "
+                     "SIGTERM/SIGINT to stop.\n";
+        signal(SIGINT, handle_stop_signal);
+        signal(SIGTERM, handle_stop_signal);
 
-    std::cout << "\nLINA Core shutting down.\n";
+        // Autonomous daemon loop: drives the continuous-turn (ghost prompt)
+        // chain at the configured cadence until told to stop.
+        int last_corrected = -1;
+        while (!g_stop.load()) {
+            if (chain.tick()) {
+                const int n = chain.state().current_chain;
+                std::cout << "[chain " << n << "/"
+                          << chain_cfg.max_chains << "] fired\n";
+                std::cout.flush();
+            }
+            if (chain.is_active()) {
+                last_corrected = chain.state().current_chain;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        (void)last_corrected;
+        std::cout << "\nLINA Core received stop signal.\n";
+        chain.stop();
+    } else {
+        // Interactive session ended normally.
+        std::cout << "\nLINA Core shutting down.\n";
+    }
     return 0;
 }

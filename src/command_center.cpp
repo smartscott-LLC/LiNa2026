@@ -14,6 +14,15 @@ namespace {
 void glfw_error_callback(int error, const char* description) {
     fprintf(stderr, "GLFW Error %d: %s\n", error, description);
 }
+
+// Anchor a panel at its default position/size — only the first time it is
+// shown (ImGuiCond_FirstUseEver), so the operator can freely move/resize
+// panels afterwards.
+void place_window(const char* title, float x, float y, float w, float h) {
+    (void)title;  // descriptive only; placement is pos/size-driven
+    ImGui::SetNextWindowPos(ImVec2(x, y));
+    ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_FirstUseEver);
+}
 } // anonymous namespace
 
 CommandCenter::CommandCenter()
@@ -53,6 +62,15 @@ void CommandCenter::set_test_handler(TestFn fn) { test_handler_ = std::move(fn);
 void CommandCenter::set_telemetry_handler(TelemetryFn fn) { telemetry_handler_ = std::move(fn); }
 void CommandCenter::set_lina_log_handler(LogFn fn) { lina_log_handler_ = std::move(fn); }
 void CommandCenter::set_sys_log_handler(LogFn fn) { sys_log_handler_ = std::move(fn); }
+void CommandCenter::set_approval_center(lina::tools::ApprovalCenter* ac) {
+    approval_center_ = ac;
+}
+void CommandCenter::set_config_apply_handler(ConfigApplyFn fn) {
+    config_apply_handler_ = std::move(fn);
+}
+void CommandCenter::set_chain_apply_handler(ChainApplyFn fn) {
+    chain_apply_handler_ = std::move(fn);
+}
 
 void CommandCenter::set_status(const std::string& key, const std::string& value, bool ok) {
     std::lock_guard<std::mutex> lock(status_mutex_);
@@ -69,9 +87,6 @@ void CommandCenter::set_status(const std::string& key, const std::string& value,
 void CommandCenter::run() {
     if (!window_ || !running_) return;
 
-    // Window positions for a clean 3-column layout
-    static bool layout_set = false;
-
     while (!glfwWindowShouldClose(window_)) {
         glfwPollEvents();
 
@@ -79,20 +94,46 @@ void CommandCenter::run() {
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
-        if (!layout_set) {
-            layout_set = true;
-            ImGui::SetNextWindowPos(ImVec2(0, 24));
-            ImGui::SetNextWindowSize(ImVec2(480, 500));
-            ImGui::SetNextWindowPos(ImVec2(0, 524));
-            ImGui::SetNextWindowSize(ImVec2(480, 556));
+        render_menubar();
+
+        // Default 3-column layout (applied only on first show). The operator
+        // can move/resize any panel afterwards.
+        {
+            const ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+            const float W = work.x;
+            const float H = work.y - 24.0f;
+            const float top = 24.0f;
+            const float left_w  = W * 0.30f;
+            const float mid_x   = W * 0.31f;
+            const float mid_w   = W * 0.42f;
+            const float right_x = W * 0.74f;
+            const float right_w = W * 0.25f;
+
+            // Left column: status + ethics + approvals.
+            place_window("System Status",  0.0f, top, left_w, H * 0.34f);
+            place_window("Ethical Polytope", 0.0f, top + H * 0.36f,
+                         left_w, H * 0.30f);
+            place_window("Auto-Approve",   0.0f, top + H * 0.68f,
+                         left_w, H * 0.30f);
+            // Center: chat + logs.
+            place_window("Chat",      mid_x, top, mid_w, H * 0.70f);
+            place_window("LINA Logs", mid_x, top + H * 0.72f, mid_w, H * 0.26f);
+            // Right: telemetry + system logs + config + tests.
+            place_window("Telemetry",      right_x, top, right_w, H * 0.30f);
+            place_window("System Logs",    right_x, top + H * 0.32f,
+                         right_w, H * 0.30f);
+            place_window("Configuration",  right_x, top + H * 0.64f,
+                         right_w, H * 0.20f);
+            place_window("Test Suites",    right_x, top + H * 0.86f,
+                         right_w, H * 0.12f);
         }
 
-        render_menubar();
         render_status_panel();
         render_telemetry_panel();
         render_chat_panel();
         render_polytope_panel();
         render_config_panel();
+        render_approval_panel();
         render_tests_panel();
         render_lina_logs_panel();
         render_sys_logs_panel();
@@ -300,8 +341,15 @@ void CommandCenter::render_telemetry_panel() {
     ImGui::Separator();
     ImGui::Spacing();
 
-    TelemetryData tel = {};
-    if (telemetry_handler_) tel = telemetry_handler_();
+    // Refresh telemetry at 2 Hz instead of every frame (each read opens
+    // /proc/meminfo + /proc/stat — wasted work 60x/sec otherwise).
+    static TelemetryData tel = {};
+    static auto last_read = std::chrono::steady_clock::time_point{};
+    const auto now_t = std::chrono::steady_clock::now();
+    if (telemetry_handler_ && now_t - last_read > std::chrono::milliseconds(500)) {
+        tel = telemetry_handler_();
+        last_read = now_t;
+    }
 
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 14));
 
@@ -386,14 +434,16 @@ void CommandCenter::render_chat_panel() {
         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4, 2));
 
-        // Use mutable buffer for InputTextMultiline (read-only, selectable)
+        // Use a stable, durable label (msg.seq) — deque pointer arithmetic is
+        // undefined and a temporary std::string's c_str() may be retained.
         std::vector<char> buf(formatted.begin(), formatted.end());
         buf.push_back('\0');
-        ImGui::InputTextMultiline(
-            ("##chat_msg_" + std::to_string(&msg - &chat_history_[0])).c_str(),
-            buf.data(), buf.size(),
-            ImVec2(-1, text_height),
-            ImGuiInputTextFlags_ReadOnly);
+        char label[64];
+        snprintf(label, sizeof(label), "##chat_msg_%llu",
+                 static_cast<unsigned long long>(msg.seq));
+        ImGui::InputTextMultiline(label, buf.data(), buf.size(),
+                                  ImVec2(-1, text_height),
+                                  ImGuiInputTextFlags_ReadOnly);
 
         ImGui::PopStyleVar(2);
         ImGui::PopStyleColor(2);
@@ -421,6 +471,7 @@ void CommandCenter::render_chat_panel() {
         user_msg.sender = "User";
         user_msg.text = chat_input_;
         user_msg.timestamp = std::chrono::system_clock::now();
+        user_msg.seq = chat_msg_seq_++;
         chat_history_.push_back(user_msg);
 
         if (chat_handler_) {
@@ -429,6 +480,7 @@ void CommandCenter::render_chat_panel() {
             lina_msg.sender = "LINA";
             lina_msg.text = response;
             lina_msg.timestamp = std::chrono::system_clock::now();
+            lina_msg.seq = chat_msg_seq_++;
             chat_history_.push_back(lina_msg);
         }
 
@@ -530,14 +582,122 @@ void CommandCenter::render_config_panel() {
     ImGui::SliderInt("Max Tokens", &max_tokens, 64, 4096);
 
     ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Continuous Turn — ghost-chain runtime control (independent of the
+    // cloud config above, so she can be throttled/stopped live).
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(t.highlight[0], t.highlight[1], t.highlight[2], 1.0f));
+    ImGui::Text("Continuous Turn (Ghost Chaining)");
+    ImGui::PopStyleColor();
+    static bool chain_enabled = false;
+    static int chain_max_chains = 50;
+    static int chain_interval = 150;
+    ImGui::Checkbox("Enable ghost chaining", &chain_enabled);
+    ImGui::SliderInt("Max chains", &chain_max_chains, 1, 200);
+    ImGui::SliderInt("Interval (seconds)", &chain_interval, 10, 3600);
+
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Button,
+        ImVec4(t.accent[0]*0.3f, t.accent[1]*0.3f, t.accent[2]*0.3f, 1.0f));
+    if (ImGui::Button("Apply Chaining", ImVec2(-1, 0))) {
+        if (chain_apply_handler_) {
+            ChainEdit edit;
+            edit.enabled = chain_enabled;
+            edit.max_chains = chain_max_chains;
+            edit.interval_seconds = chain_interval;
+            chain_apply_handler_(edit);
+        }
+    }
+    ImGui::PopStyleColor();
+
+    ImGui::Spacing();
     ImGui::Spacing();
 
     ImGui::PushStyleColor(ImGuiCol_Button,
         ImVec4(t.success[0]*0.3f, t.success[1]*0.3f, t.success[2]*0.3f, 1.0f));
     if (ImGui::Button("Apply Configuration", ImVec2(-1, 0))) {
-        // Configuration applied — handlers would update here
+        if (config_apply_handler_) {
+            RuntimeConfigEdit edit;
+            edit.api_url     = api_url;
+            edit.api_key     = api_key;
+            edit.api_model   = api_model;
+            edit.temperature = temperature;
+            edit.max_tokens  = max_tokens;
+            config_apply_handler_(edit);
+        }
     }
     ImGui::PopStyleColor();
+
+    ImGui::End();
+}
+
+void CommandCenter::render_approval_panel() {
+    ImGui::Begin("Auto-Approve");
+    auto t = obsidian_theme();
+
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(t.accent[0], t.accent[1], t.accent[2], 1.0f));
+    ImGui::SetWindowFontScale(1.15f);
+    ImGui::Text("AUTO-APPROVE");
+    ImGui::SetWindowFontScale(1.0f);
+    ImGui::PopStyleColor();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::TextColored(ImVec4(t.highlight[0], t.highlight[1], t.highlight[2], 1.0f),
+                       "Tool-Approval Policy");
+    ImGui::Spacing();
+
+    if (approval_center_) {
+        int sel = static_cast<int>(approval_center_->mode());
+
+        ImGui::RadioButton("Allow All (autonomous)", &sel,
+                           static_cast<int>(lina::tools::ApprovalMode::AllowAll));
+        ImGui::SameLine();
+        ImGui::RadioButton("Ask (raise a prompt)", &sel,
+                           static_cast<int>(lina::tools::ApprovalMode::Ask));
+        ImGui::SameLine();
+        ImGui::RadioButton("Deny (off)", &sel,
+                           static_cast<int>(lina::tools::ApprovalMode::Deny));
+
+        if (sel != static_cast<int>(approval_center_->mode())) {
+            approval_center_->set_mode(static_cast<lina::tools::ApprovalMode>(sel));
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        // Live pending approvals (Ask mode).
+        auto pending = approval_center_->pending();
+        if (pending.empty()) {
+            ImGui::TextColored(ImVec4(t.text_dim[0], t.text_dim[1], t.text_dim[2], 1.0f),
+                               "No pending tool calls.");
+        } else {
+            ImGui::TextColored(ImVec4(t.highlight[0], t.highlight[1], t.highlight[2], 1.0f),
+                               "Pending tool calls (%zu)", pending.size());
+            ImGui::BeginChild("PendingApprovals", ImVec2(0, 0), true);
+            for (const auto& req : pending) {
+                ImGui::PushID(req.action_id.c_str());
+                ImGui::TextColored(ImVec4(t.accent[0], t.accent[1], t.accent[2], 1.0f),
+                                   "%s", req.tool_name.c_str());
+                ImGui::TextWrapped("%s", req.description.c_str());
+                ImGui::Spacing();
+                if (ImGui::Button("Approve", ImVec2(-1, 0))) {
+                    approval_center_->resolve(req.action_id, true);
+                }
+                if (ImGui::Button("Deny", ImVec2(-1, 0))) {
+                    approval_center_->resolve(req.action_id, false);
+                }
+                ImGui::Separator();
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+        }
+    } else {
+        ImGui::TextColored(ImVec4(t.text_dim[0], t.text_dim[1], t.text_dim[2], 1.0f),
+                           "Approval broker not bound.");
+    }
 
     ImGui::End();
 }
@@ -559,6 +719,26 @@ void CommandCenter::render_tests_panel() {
         "Inference Engine", "DragonCache IPC", "Tool Engine",
         "SurgicalWeave", "Full Integration"
     };
+
+    // Run All Tests button
+    ImGui::PushStyleColor(ImGuiCol_Button,
+        ImVec4(t.success[0]*0.3f, t.success[1]*0.3f, t.success[2]*0.3f, 1.0f));
+    if (ImGui::Button("Run ALL Tests", ImVec2(-1, 0))) {
+        if (test_handler_) {
+            // Clear previous results
+            test_results_.clear();
+
+            // Run all 8 individual tests
+            for (int i = 0; i < 8; ++i) {
+                active_test_ = test_names[i];
+                auto result = test_handler_(test_names[i]);
+                test_results_.push_back(result);
+            }
+            active_test_ = "";
+        }
+    }
+    ImGui::PopStyleColor();
+    ImGui::Spacing();
 
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 10));
 
@@ -592,10 +772,28 @@ void CommandCenter::render_tests_panel() {
     ImGui::Separator();
     ImGui::Spacing();
 
-    // Results
+    // Statistics
+    int total_tests = static_cast<int>(test_results_.size());
+    int passed_tests = 0;
+    for (const auto& r : test_results_) {
+        if (r.passed) passed_tests++;
+    }
+    int failed_tests = total_tests - passed_tests;
+
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(t.highlight[0], t.highlight[1], t.highlight[2], 1.0f));
-    ImGui::Text("Results");
+    ImGui::Text("Results: %d/%d passed", passed_tests, total_tests);
     ImGui::PopStyleColor();
+
+    // Pass/Fail color indicator
+    if (total_tests > 0) {
+        ImGui::SameLine();
+        ImVec4 stat_color = (failed_tests == 0) ?
+            ImVec4(t.success[0], t.success[1], t.success[2], 1.0f) :
+            (passed_tests > 0 ? ImVec4(t.warning[0], t.warning[1], t.warning[2], 1.0f) :
+                              ImVec4(t.error[0], t.error[1], t.error[2], 1.0f));
+        ImGui::TextColored(stat_color, " (%d failed)", failed_tests);
+    }
+    ImGui::Spacing();
 
     ImGui::BeginChild("TestResults", ImVec2(0, 0), true);
     for (const auto& r : test_results_) {
@@ -671,7 +869,8 @@ void CommandCenter::render_sys_logs_panel() {
     ImGui::Separator();
     ImGui::Spacing();
 
-    // Refresh button
+    // Refresh only on demand or every 3 s — spawning a journalctl subprocess
+    // on every frame pegs the CPU and thrashes the journal.
     static bool refresh = false;
     if (ImGui::Button("Refresh", ImVec2(100, 0))) refresh = true;
 
@@ -685,10 +884,18 @@ void CommandCenter::render_sys_logs_panel() {
                        ImGuiWindowFlags_AlwaysVerticalScrollbar);
 
     if (sys_log_handler_) {
-        auto lines = sys_log_handler_();
+        static std::vector<std::string> cached;
+        static auto last_fetch = std::chrono::steady_clock::time_point{};
+        const auto now = std::chrono::steady_clock::now();
+        const auto kInterval = std::chrono::seconds(3);
+        if (refresh || now - last_fetch > kInterval) {
+            cached = sys_log_handler_();
+            last_fetch = now;
+            refresh = false;
+        }
         ImGui::PushStyleColor(ImGuiCol_Text,
             ImVec4(t.text_dim[0], t.text_dim[1], t.text_dim[2], 1.0f));
-        for (const auto& line : lines) {
+        for (const auto& line : cached) {
             ImGui::TextUnformatted(line.c_str());
         }
         ImGui::PopStyleColor();

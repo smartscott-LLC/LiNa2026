@@ -35,6 +35,7 @@
 #include <sstream>
 #include <thread>
 #include <utility>
+#include <nlohmann/json.hpp>
 
 #include "tool_engine.hpp"
 
@@ -340,6 +341,9 @@ public:
     // Receives one complete message payload. Returns false on close/error.
     bool receive(std::string& payload, int timeout_ms) {
         if (fd_ < 0) return false;
+        // Hard cap on a single WS frame so a corrupt/hostile peer can't force
+        // a multi-GB allocation before we've read anything.
+        constexpr uint64_t kMaxFrameBytes = 64ULL * 1024 * 1024;
         payload.clear();
         for (;;) {
             struct pollfd pfd;
@@ -368,6 +372,11 @@ public:
             }
             unsigned char mask[4] = {0, 0, 0, 0};
             if (masked && recv_exact(mask, 4) != 4) return false;
+            // Enforce the frame cap before any allocation.
+            if (len > kMaxFrameBytes) {
+                close();
+                return false;
+            }
 
             std::string data(static_cast<size_t>(len), '\0');
             if (len > 0 && recv_exact(reinterpret_cast<unsigned char*>(&data[0]),
@@ -454,7 +463,22 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         std::string err = ensure_locked();
         if (!err.empty()) return err;
-        return call_ok("Page.navigate", "{\"url\":\"" + escape_json(url) + "\"}");
+        const std::string r =
+            call_ok("Page.navigate", "{\"url\":\"" + escape_json(url) + "\"}");
+        if (r.empty()) return "cdp timeout/error";
+        if (r.find("error") != std::string::npos) return r;
+        // Bounded wait for the document to finish loading so subsequent
+        // click/type/read calls don't race against the previous/blank page.
+        const auto deadline = std::chrono::steady_clock::now()
+                              + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const std::string state = eval_locked("document.readyState");
+            if (state == "complete" || state == "\"complete\"") {
+                return "navigated to " + url;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return "navigated to " + url + " (load wait timed out)";
     }
 
     std::string eval(const std::string& expression) {
@@ -466,25 +490,39 @@ public:
             + "\",\"returnByValue\":true,\"awaitPromise\":true}";
         const std::string response = call("Runtime.evaluate", params);
         if (response.empty()) return "cdp error";
-        // Extract result.result.value (string, number, or object).
-        const std::string value = json_string(response, "value");
-        if (!value.empty()) return value;
-        const std::string object = json_object(response, "value");
-        if (!object.empty()) return object;
-        // Could be a bare number or null — pull the raw value field.
-        const auto pos = response.find("\"value\"");
-        if (pos != std::string::npos) {
-            auto start = pos + 7;
-            while (start < response.size() && (response[start] == ' '
-                   || response[start] == ':')) ++start;
-            if (start < response.size()) {
-                auto end = start;
-                while (end < response.size() && response[end] != ','
-                       && response[end] != '}') ++end;
-                return response.substr(start, end - start);
+        try {
+            const nlohmann::json j = nlohmann::json::parse(response);
+            // Top-level CDP error.
+            if (j.contains("error")) {
+                return "cdp error: "
+                       + j["error"].value("message", std::string("unspecified"));
             }
+            // Runtime exception inside the evaluated expression.
+            const auto result =
+                j.value("result", nlohmann::json::object());
+            if (result.contains("exceptionDetails")) {
+                std::string desc =
+                    result["exceptionDetails"]
+                        .value("text", std::string("exception"));
+                const auto& ex = result["exceptionDetails"].value(
+                    "exception", nlohmann::json::object());
+                if (ex.contains("description")) {
+                    desc = ex["description"].get<std::string>();
+                }
+                return "js exception: " + desc;
+            }
+            // Success: result.result.value (string, number, bool, object).
+            const auto r = result.value("result", nlohmann::json::object());
+            if (r.contains("value")) {
+                const auto& v = r["value"];
+                if (v.is_string())  return v.get<std::string>();
+                if (v.is_primitive()) return v.dump();
+                return v.dump();
+            }
+            return "null";
+        } catch (const std::exception&) {
+            return "cdp error: unparseable response";
         }
-        return "null";
     }
 
     std::string click(const std::string& selector) {
@@ -554,6 +592,7 @@ private:
     int64_t next_id_{1};
     std::string session_id_;
     std::string target_id_;
+    std::string profile_;
 
     bool connected() const {
         return ws_ && ws_->connected() && !session_id_.empty();
@@ -570,8 +609,29 @@ private:
         ws_.reset();
         if (pid_ > 0) {
             kill(pid_, SIGTERM);
-            waitpid(pid_, nullptr, 0);
+            // Bounded wait — never wedge the tool chain on a hung Chrome.
+            const auto deadline = std::chrono::steady_clock::now()
+                                  + std::chrono::seconds(5);
+            int status = 0;
+            while (std::chrono::steady_clock::now() < deadline) {
+                const pid_t r = waitpid(pid_, &status, WNOHANG);
+                if (r == pid_) break;
+                if (r < 0 && errno != EINTR) break;
+                struct timespec ts{0, 20 * 1000 * 1000}; // 20 ms
+                nanosleep(&ts, nullptr);
+            }
+            // Still alive after the grace period? Escalate and reap.
+            if (waitpid(pid_, &status, WNOHANG) == 0) {
+                kill(pid_, SIGKILL);
+                waitpid(pid_, &status, 0);
+            }
             pid_ = -1;
+        }
+        // Best-effort removal of the isolated /tmp profile (no disk leak).
+        if (!profile_.empty()) {
+            std::error_code ec;
+            fs::remove_all(profile_, ec);
+            profile_.clear();
         }
         session_id_.clear();
         target_id_.clear();
@@ -608,7 +668,8 @@ private:
         if (binary.empty()) return "no browser binary found (LINA_BROWSER_PATH)";
 
         // Isolated profile in /tmp so her browsing never touches a real one.
-        const std::string profile =
+        // Tracked so close_locked() can remove it (no disk leak).
+        profile_ =
             (fs::temp_directory_path()
              / ("lina-browser-" + std::to_string(
                     std::chrono::steady_clock::now().time_since_epoch().count())))
@@ -634,7 +695,7 @@ private:
                   "--no-first-run",
                   "--no-default-browser-check",
                   "--remote-debugging-port=0",
-                  ("--user-data-dir=" + profile).c_str(),
+                  ("--user-data-dir=" + profile_).c_str(),
                   "about:blank",
                   static_cast<char*>(nullptr));
             _exit(127);

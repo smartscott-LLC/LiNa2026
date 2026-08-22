@@ -4,9 +4,10 @@
 
 LINA is a bare-metal C++17 AI system with geometric ethics — a 14-dimensional ethical polytope that gates every response, dual-tier memory (volatile + permanent), hybrid inference (local llama.cpp + cloud fallback), a lock-free IPC layer on huge pages, and a full tool chain so she can work autonomously.
 
-**Deployment:** Kansas City, MO  
-**Identity:** ● Point C (Acceptable)  
+**Deployment:** Kansas City, MO
+**Identity:** ● Point C (Acceptable)
 **Runtime:** 100% C++17 — no Python, no garbage collection, no interpreter in the execution path.
+**Current LLM:** cloud provider (OpenAI-compatible) — the local model carve is disabled (see DragonCache v3).
 
 ---
 
@@ -61,17 +62,19 @@ LINA is a bare-metal C++17 AI system with geometric ethics — a 14-dimensional 
 ## Quick Start
 
 ```bash
-# Build
-cd cmake-build-debug && cmake .. -DCMAKE_BUILD_TYPE=Debug && cmake --build . -j$(nproc)
+# Build (Release — requires redis-plus-plus, llama.cpp, libpqxx, libcurl,
+#           nlohmann_json, glfw3; all already present on this box)
+cd cmake-build-release && cmake .. -DCMAKE_BUILD_TYPE=Release && cmake --build . -j$(nproc)
 
 # Configure
-cp .env.example .env    # then edit .env with your settings
+cp .env.example .env    # then edit .env with your settings (keep the API key)
 
 # Start Dragonfly (volatile cache)
 dragonfly --bind 127.0.0.1 --port 6379 &
 
 # Run
-./start_lina.sh --headless
+./start_lina.sh            # interactive (Obsidian Command Center)
+./start_lina.sh --headless # autonomous daemon (SIGTERM/SIGINT to stop)
 ```
 
 ---
@@ -96,6 +99,8 @@ All runtime settings live in `.env`. Copy `.env.example` and fill in your values
 | `LINA_PG_CONNECTION` | `dbname=lina user=postgres...` | PostgreSQL connection string |
 | `LINA_SEASON` | `spring` | Development season (spring/summer/fall/winter) |
 | `LINA_WORKSPACE` | `./workspace` | LINA's private workspace directory |
+| `LINA_HOME_SCOPE` | `/home/server` | Read/write scope her tools may reach with absolute paths |
+| `LINA_APPROVAL_MODE` | `allow_all` | Tool approval policy: `allow_all` \| `ask` \| `deny` (also switchable live in the Command Center) |
 | `LINA_AUTO_CHAIN` | `false` | Auto-start continuous turn on boot |
 | `LINA_MAX_CHAINS` | `50` | Max ghost prompt chain depth |
 | `LINA_CHAIN_INTERVAL` | `180` | Seconds between ghost prompts |
@@ -145,11 +150,16 @@ A hub-and-spoke architecture on huge pages. Every service mmaps the same physica
 - **Carve tool:** `dragoncache_carve` — reserves pages, mounts hugetlbfs, creates pool
 
 ```bash
-sudo ./cmake-build-debug/dragoncache_carve           # carve
-sudo ./cmake-build-debug/dragoncache_carve --status   # check
-sudo ./cmake-build-debug/dragoncache_carve --verify   # full verify
-sudo ./cmake-build-debug/dragoncache_carve --release  # tear down
+sudo ./cmake-build-release/dragoncache_carve           # carve (v3, cloud-only — no model carve)
+sudo ./cmake-build-release/dragoncache_carve --status   # check
+sudo ./cmake-build-release/dragoncache_carve --verify   # full verify
+sudo ./cmake-build-release/dragoncache_carve --release  # tear down
 ```
+
+> **v3 (cloud-only):** the pool (header + rings + work areas) is the whole
+> carve — ~1 GiB of huge pages. The local GGUF model files are no longer
+> pinned onto hugetlbfs. Re-enable edge inference by restoring the model
+> carve and pointing `LINA_MODEL_PATH` at a model.
 
 ### Tool Engine
 
@@ -178,7 +188,7 @@ Dear ImGui UI rendered via OpenGL3/GLFW.
 - **Backgrounds:** Obsidian (deep charcoal)
 - **Accents:** Metallic gold
 - **Highlights:** Electric blue
-- **Panels:** System status, inference config (runtime editable), 14D polytope viewer
+- **Panels:** System status, live telemetry, chat, 14D polytope viewer, inference config (applies live to the cloud backend), **Auto-Approve** (Allow All / Ask / Deny — surfaces and gates every tool call), and test suites
 
 ---
 

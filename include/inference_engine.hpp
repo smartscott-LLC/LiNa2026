@@ -5,6 +5,7 @@
 #include <optional>
 #include <memory>
 #include <functional>
+#include <mutex>
 
 struct llama_context;
 struct llama_model;
@@ -47,6 +48,17 @@ public:
 
     bool load_model(const InferenceConfig& config);
     void set_cloud_fallback(const CloudFallbackConfig& config);
+    // Runtime reconfiguration (Command Center): swap cloud endpoint/key/model
+    // and generation params live, without tearing down the engine.
+    void update_cloud_config(const CloudFallbackConfig& config) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cloud_config_ = config;
+    }
+    void set_generation_params(float temperature, int max_tokens) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        config_.temperature = temperature;
+        config_.max_tokens = max_tokens;
+    }
 
     InferenceResult generate(const std::string& prompt);
     InferenceResult generate_chat(const std::vector<ApiMessage>& messages);
@@ -65,6 +77,7 @@ private:
     bool loaded_ = false;
     InferenceConfig config_;
     std::optional<CloudFallbackConfig> cloud_config_;
+    std::mutex mutex_;
 };
 
 } // namespace lina

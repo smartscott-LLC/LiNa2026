@@ -1,10 +1,9 @@
 # lina-dragoncache.service — the RAM unlock, phase one.
 #
-# Carves her pool + pins her weights onto huge pages (pure C++, no Python —
-# replaces the legacy dragoncache_carve.py oneshot). The carve mounts
-# hugetlbfs if needed, reserves 2M huge pages, creates /mnt/huge/lina_pool
-# (header + TX/RX rings + work areas) and the standalone pinned model files
-# (/mnt/huge/lina_model.gguf, /mnt/huge/lina_mmproj.gguf).
+# Carves her pool onto huge pages (pure C++, no Python). The carve mounts
+# hugetlbfs if needed, reserves 2M huge pages, and creates /mnt/huge/lina_pool
+# (header + TX/RX rings + work areas). Cloud-only runtime (v3): the local GGUF
+# model files are deliberately NOT carved — the pool is the whole carve.
 #
 # Install:
 #   sudo cp scripts/lina-dragoncache.service /etc/systemd/system/
@@ -15,14 +14,14 @@
 # it; her memories live in PostgreSQL (5433).
 
 [Unit]
-Description=LINA DragonCache — the carved pool + pinned weights on huge pages (v2, C++)
+Description=LINA DragonCache — the carved pool on huge pages (v3, cloud-only)
 After=mnt-huge.mount
 Requires=mnt-huge.mount
 
 [Service]
 Type=oneshot
-ExecStart=/home/server/Lina_cpx/build/dragoncache_carve
-ExecStartPost=/home/server/Lina_cpx/build/dragoncache_carve --verify
+ExecStart=/home/server/LiNa2026/cmake-build-release/dragoncache_carve
+ExecStartPost=/home/server/LiNa2026/cmake-build-release/dragoncache_carve --verify
 RemainAfterExit=yes
 
 [Install]
