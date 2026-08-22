@@ -77,13 +77,14 @@ PermanentMemory::PermanentMemory(const std::string& connection_string)
             "  embedding vector(" + std::to_string(EMBEDDING_DIM) + "),"
             "  created_at TIMESTAMPTZ DEFAULT NOW()"
             ")");
+        // HNSW index works on empty tables (IVFFlat needs 100+ rows)
         w.exec(
             "CREATE INDEX IF NOT EXISTS idx_embedding "
-            "ON semantic_memory USING ivfflat (embedding vector_cosine_ops) "
-            "WITH (lists = 100)");
+            "ON semantic_memory USING hnsw (embedding vector_cosine_ops)");
         w.commit();
         connected_ = true;
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        fprintf(stderr, "[PermanentMemory] init error: %s\n", e.what());
         connected_ = false;
     }
 }

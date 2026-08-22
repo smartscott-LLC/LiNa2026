@@ -372,11 +372,31 @@ void CommandCenter::render_chat_panel() {
             ? ImVec4(t.highlight[0], t.highlight[1], t.highlight[2], 1.0f)
             : ImVec4(t.accent[0], t.accent[1], t.accent[2], 1.0f);
 
+        // Format message into selectable buffer
+        std::string formatted = std::string("[") + msg.sender + "] " +
+            (is_lina ? "\xe2\x97\x86" : "\xe2\x97\x89") + ": " + msg.text;
+
+        // Calculate height needed for this message
+        float text_width = ImGui::GetContentRegionAvail().x - 20;
+        float text_height = ImGui::CalcTextSize(formatted.c_str(), nullptr, false,
+                                                 text_width).y + 8;
+
         ImGui::PushStyleColor(ImGuiCol_Text, color);
-        ImGui::TextWrapped("[%s] %s: %s", msg.sender.c_str(),
-                           is_lina ? "\xe2\x97\x86" : "\xe2\x97\x89",
-                           msg.text.c_str());
-        ImGui::PopStyleColor();
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4, 2));
+
+        // Use mutable buffer for InputTextMultiline (read-only, selectable)
+        std::vector<char> buf(formatted.begin(), formatted.end());
+        buf.push_back('\0');
+        ImGui::InputTextMultiline(
+            ("##chat_msg_" + std::to_string(&msg - &chat_history_[0])).c_str(),
+            buf.data(), buf.size(),
+            ImVec2(-1, text_height),
+            ImGuiInputTextFlags_ReadOnly);
+
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(2);
         ImGui::Spacing();
     }
 

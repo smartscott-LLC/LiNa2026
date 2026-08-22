@@ -231,4 +231,79 @@ std::string InferenceEngine::generate_cloud(const std::string& prompt) {
     }
 }
 
+InferenceResult InferenceEngine::generate_chat(
+    const std::vector<ApiMessage>& messages) {
+    auto start = std::chrono::high_resolution_clock::now();
+
+    // Cloud-only path for now (local model offline)
+    if (cloud_config_.has_value()) {
+        try {
+            auto text = generate_chat_cloud(messages);
+            auto end = std::chrono::high_resolution_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(end - start).count();
+            return {text, true, ms, 0};
+        } catch (const std::exception& e) {
+            return {std::string("[INFERENCE ERROR: ") + e.what() + "]", true, 0, 0};
+        }
+    }
+
+    return {"[INFERENCE ERROR: No cloud fallback configured]", false, 0, 0};
+}
+
+std::string InferenceEngine::generate_chat_cloud(
+    const std::vector<ApiMessage>& messages) {
+    if (!cloud_config_.has_value()) {
+        throw std::runtime_error("No cloud fallback configured");
+    }
+
+    const auto& cfg = *cloud_config_;
+
+    nlohmann::json msgs = nlohmann::json::array();
+    for (const auto& m : messages) {
+        msgs.push_back({{"role", m.role}, {"content", m.content}});
+    }
+
+    nlohmann::json payload = {
+        {"model", cfg.model_name},
+        {"messages", msgs},
+        {"max_tokens", config_.max_tokens},
+        {"temperature", config_.temperature}
+    };
+
+    std::string body = payload.dump();
+    std::string response;
+
+    CURL* curl = curl_easy_init();
+    if (!curl) throw std::runtime_error("curl init failed");
+
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+
+    std::string auth = "Authorization: Bearer " + cfg.api_key;
+    headers = curl_slist_append(headers, auth.c_str());
+
+    curl_easy_setopt(curl, CURLOPT_URL, cfg.api_url.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, static_cast<long>(cfg.timeout_ms));
+
+    CURLcode res = curl_easy_perform(curl);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK) {
+        throw std::runtime_error("Cloud request failed: " +
+                                 std::string(curl_easy_strerror(res)));
+    }
+
+    try {
+        auto json = nlohmann::json::parse(response);
+        return json["choices"][0]["message"]["content"].get<std::string>();
+    } catch (const std::exception&) {
+        throw std::runtime_error("Failed to parse cloud response");
+    }
+}
+
 } // namespace lina

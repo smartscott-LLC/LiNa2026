@@ -35,6 +35,11 @@ struct InferenceResult {
     int tokens_generated;
 };
 
+struct ApiMessage {
+    std::string role;    // "system", "user", "assistant"
+    std::string content;
+};
+
 class InferenceEngine {
 public:
     InferenceEngine();
@@ -44,6 +49,7 @@ public:
     void set_cloud_fallback(const CloudFallbackConfig& config);
 
     InferenceResult generate(const std::string& prompt);
+    InferenceResult generate_chat(const std::vector<ApiMessage>& messages);
 
     bool is_model_loaded() const;
     bool has_cloud_fallback() const;
@@ -51,6 +57,7 @@ public:
 private:
     std::string generate_local(const std::string& prompt);
     std::string generate_cloud(const std::string& prompt);
+    std::string generate_chat_cloud(const std::vector<ApiMessage>& messages);
 
     llama_model* model_ = nullptr;
     llama_context* ctx_ = nullptr;
