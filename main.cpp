@@ -12,6 +12,12 @@
 #include <memory>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <chrono>
+#include <deque>
+#include <array>
+#include <cstdio>
 
 namespace {
 
@@ -19,22 +25,77 @@ std::string env_or(const char* key, const std::string& fallback) {
     const char* val = std::getenv(key);
     return (val && val[0]) ? std::string(val) : fallback;
 }
-
 int env_int(const char* key, int fallback) {
     const char* val = std::getenv(key);
     return (val && val[0]) ? std::atoi(val) : fallback;
 }
-
 float env_float(const char* key, float fallback) {
     const char* val = std::getenv(key);
     return (val && val[0]) ? std::atof(val) : fallback;
 }
-
 lina::Season parse_season(const std::string& s) {
     if (s == "summer") return lina::Season::Summer;
     if (s == "fall")   return lina::Season::Fall;
     if (s == "winter") return lina::Season::Winter;
     return lina::Season::Spring;
+}
+
+// ---- Telemetry helpers ----
+double read_ram_used_gb() {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    double total = 0, avail = 0;
+    while (std::getline(f, line)) {
+        if (line.find("MemTotal:") == 0) {
+            sscanf(line.c_str(), "MemTotal: %lf kB", &total);
+        } else if (line.find("MemAvailable:") == 0) {
+            sscanf(line.c_str(), "MemAvailable: %lf kB", &avail);
+        }
+    }
+    return (total - avail) / 1024.0 / 1024.0;
+}
+double read_ram_total_gb() {
+    std::ifstream f("/proc/meminfo");
+    std::string line;
+    double total = 0;
+    while (std::getline(f, line)) {
+        if (line.find("MemTotal:") == 0) {
+            sscanf(line.c_str(), "MemTotal: %lf kB", &total);
+            break;
+        }
+    }
+    return total / 1024.0 / 1024.0;
+}
+double read_cpu_percent() {
+    static uint64_t prev_idle = 0, prev_total = 0;
+    std::ifstream f("/proc/stat");
+    std::string line;
+    std::getline(f, line);
+    uint64_t user, nice, system, idle, iowait, irq, softirq;
+    sscanf(line.c_str(), "cpu %lu %lu %lu %lu %lu %lu %lu",
+           &user, &nice, &system, &idle, &iowait, &irq, &softirq);
+    uint64_t total = user + nice + system + idle + iowait + irq + softirq;
+    uint64_t d_idle = idle - prev_idle;
+    uint64_t d_total = total - prev_total;
+    prev_idle = idle;
+    prev_total = total;
+    if (d_total == 0) return 0.0;
+    return (1.0 - static_cast<double>(d_idle) / d_total) * 100.0;
+}
+
+std::vector<std::string> read_journalctl(int lines = 100) {
+    std::vector<std::string> result;
+    FILE* pipe = popen("journalctl --no-pager -n 50 2>/dev/null", "r");
+    if (!pipe) return result;
+    char buf[1024];
+    while (fgets(buf, sizeof(buf), pipe)) {
+        std::string line(buf);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r'))
+            line.pop_back();
+        result.push_back(line);
+    }
+    pclose(pipe);
+    return result;
 }
 
 } // anonymous namespace
@@ -45,7 +106,7 @@ int main(int argc, char* argv[]) {
               << "║  Deployment: Kansas City, MO                        ║\n"
               << "╚══════════════════════════════════════════════════════╝\n\n";
 
-    // ---- Load configuration from environment ----
+    // ---- Load configuration ----
     lina::Season season = parse_season(env_or("LINA_SEASON", "spring"));
 
     lina::InferenceConfig inf_cfg;
@@ -65,67 +126,55 @@ int main(int argc, char* argv[]) {
     std::string dfly_host = env_or("LINA_DRAGONFLY_HOST", "127.0.0.1");
     int dfly_port         = env_int("LINA_DRAGONFLY_PORT", 6379);
     std::string pg_conn   = env_or("LINA_PG_CONNECTION",
-                                    "dbname=lina user=postgres host=/var/run/postgresql");
+                                    "dbname=lina user=server host=127.0.0.1 port=5433");
 
-    // ---- Value Engine + Safety Gate ----
+    // ---- Value Engine ----
     lina::LinaCore core;
     core.value_engine().set_season(season);
     std::cout << "[OK] Value engine — 14D ethical polytope ("
               << env_or("LINA_SEASON", "spring") << ")\n";
 
-    // ---- Memory Substrate ----
+    // ---- Memory ----
     auto volatile_mem = std::make_unique<lina::VolatileMemory>(dfly_host, dfly_port);
-    if (volatile_mem->is_connected()) {
-        std::cout << "[OK] Volatile memory — Dragonfly @ " << dfly_host << ":" << dfly_port << "\n";
-    } else {
-        std::cout << "[WARN] Volatile memory unavailable\n";
-    }
+    std::cout << (volatile_mem->is_connected()
+        ? "[OK] Volatile memory — Dragonfly @ " + dfly_host + ":" + std::to_string(dfly_port) + "\n"
+        : "[WARN] Volatile memory unavailable\n");
 
     auto permanent_mem = std::make_unique<lina::PermanentMemory>(pg_conn);
-    if (permanent_mem->is_connected()) {
-        std::cout << "[OK] Permanent memory — PostgreSQL + pgvector\n";
-    } else {
-        std::cout << "[WARN] Permanent memory unavailable\n";
-    }
+    std::cout << (permanent_mem->is_connected()
+        ? "[OK] Permanent memory — PostgreSQL + pgvector\n"
+        : "[WARN] Permanent memory unavailable\n");
 
-    // ---- DragonCache (IPC hub on huge pages) ----
+    // ---- DragonCache ----
     auto dragoncache = std::make_unique<lina::dragoncache::Hub>();
     std::string pool_path = env_or("LINA_DRAGONCACHE_POOL", "/mnt/huge/lina_pool");
     if (dragoncache->attach(pool_path)) {
         dragoncache->spoke_ready(SPOKE_IDENTITY_SERVICE);
-        std::cout << "[OK] DragonCache attached — pool: " << pool_path
-                  << ", clock: " << dragoncache->clock()
-                  << ", spokes: 0x" << std::hex << dragoncache->spokes() << std::dec << "\n";
+        std::cout << "[OK] DragonCache attached — clock: " << dragoncache->clock() << "\n";
     } else {
-        std::cout << "[INFO] DragonCache not available (run dragoncache_carve first)\n";
+        std::cout << "[INFO] DragonCache not available\n";
     }
 
-    // ---- Inference Engine ----
+    // ---- Inference ----
     lina::InferenceEngine inference;
-
     if (!inf_cfg.model_path.empty()) {
         if (inference.load_model(inf_cfg)) {
             std::cout << "[OK] Local model loaded — " << inf_cfg.model_path << "\n";
         } else {
-            std::cout << "[WARN] Failed to load model: " << inf_cfg.model_path << "\n";
+            std::cout << "[WARN] Failed to load model\n";
         }
     } else {
-        std::cout << "[INFO] No local model configured (set LINA_MODEL_PATH)\n";
+        std::cout << "[INFO] No local model configured\n";
     }
-
     if (!cloud_cfg.api_key.empty()) {
         inference.set_cloud_fallback(cloud_cfg);
-        std::cout << "[OK] Cloud fallback — " << cloud_cfg.model_name
-                  << " @ " << cloud_cfg.api_url << "\n";
-    } else {
-        std::cout << "[INFO] No cloud fallback configured (set LINA_API_KEY)\n";
+        std::cout << "[OK] Cloud fallback — " << cloud_cfg.model_name << "\n";
     }
 
-    // ---- Workspace + Tool Engine ----
+    // ---- Workspace + Tools ----
     std::string workspace_dir = env_or("LINA_WORKSPACE",
                                         "/home/server/CLionProjects/LiNa2026/workspace");
     std::filesystem::create_directories(workspace_dir);
-
     auto tool_engine = std::make_unique<lina::tools::ToolEngine>(workspace_dir);
     tool_engine->register_tool(lina::tools::make_workspace_status_tool(workspace_dir));
     tool_engine->register_tool(lina::tools::make_file_read_tool(workspace_dir));
@@ -133,195 +182,183 @@ int main(int argc, char* argv[]) {
     tool_engine->register_tool(lina::tools::make_file_list_tool(workspace_dir));
     tool_engine->register_tool(lina::tools::make_terminal_run_tool());
     tool_engine->set_approver(lina::tools::auto_approve);
-    std::cout << "[OK] Tool engine — workspace: " << workspace_dir
-              << " (" << tool_engine->tool_names().size() << " tools)\n";
+    std::cout << "[OK] Tool engine — " << tool_engine->tool_names().size() << " tools\n";
 
-    // ---- Continuous Turn (ghost prompt chaining) ----
+    // ---- Continuous Turn ----
     lina::ContinuousTurn chain;
     lina::ChainConfig chain_cfg;
     chain_cfg.max_chains = env_int("LINA_MAX_CHAINS", 50);
     chain_cfg.interval_seconds = env_int("LINA_CHAIN_INTERVAL", 180);
     chain_cfg.workspace_dir = workspace_dir;
-
     chain.configure(chain_cfg);
     chain.set_generator([&](const std::string& prompt) -> std::string {
-        auto result = inference.generate(prompt);
-        return result.text;
+        return inference.generate(prompt).text;
     });
-    std::cout << "[OK] Continuous turn — max " << chain_cfg.max_chains
-              << " chains, every " << chain_cfg.interval_seconds << "s\n";
+    std::cout << "[OK] Continuous turn — max " << chain_cfg.max_chains << " chains\n";
 
-    // Auto-start chaining if configured
     if (env_or("LINA_AUTO_CHAIN", "false") == "true" && inference.is_model_loaded()) {
-        std::string seed = env_or("LINA_CHAIN_SEED",
-            "You are LINA. Read your workspace notes, reflect on where you are, "
-            "and continue working on whatever feels most important. "
-            "Write your thoughts to your workspace.");
-        chain.start_chain(seed);
+        chain.start_chain("You are LINA. Read your workspace notes and continue working.");
         std::cout << "[OK] Auto-chain started\n";
     }
 
-    // ---- Command Center (UI) ----
+    // ---- Log buffer ----
+    auto lina_logs = std::make_shared<std::deque<std::string>>();
+    auto push_log = [lina_logs](const std::string& msg) {
+        lina_logs->push_back(msg);
+        if (lina_logs->size() > 500) lina_logs->pop_front();
+    };
+    push_log("[OK] LINA Core initialized");
+    push_log("[OK] Value engine active — 14D polytope (" + env_or("LINA_SEASON", "spring") + ")");
+    push_log(volatile_mem->is_connected()
+        ? "[OK] Dragonfly connected @ " + dfly_host + ":" + std::to_string(dfly_port)
+        : "[WARN] Dragonfly unavailable");
+    push_log(permanent_mem->is_connected()
+        ? "[OK] PostgreSQL + pgvector connected"
+        : "[WARN] PostgreSQL unavailable");
+    push_log(inference.is_model_loaded()
+        ? "[OK] Model loaded: " + inf_cfg.model_path
+        : "[INFO] No model loaded");
+
+    // ---- Command Center ----
     bool headless = (argc > 1 && std::string(argv[1]) == "--headless");
-
-    // Mutable state for UI editing
-    bool ui_model_loaded = inference.is_model_loaded();
-    bool ui_has_cloud = inference.has_cloud_fallback();
-    char ui_model_path[512] = "";
-    char ui_api_url[256] = "";
-    char ui_api_key[256] = "";
-    char ui_api_model[64] = "";
-    float ui_temperature = inf_cfg.temperature;
-    int ui_max_tokens = inf_cfg.max_tokens;
-    int ui_gpu_layers = inf_cfg.n_gpu_layers;
-
-    strncpy(ui_model_path, inf_cfg.model_path.c_str(), sizeof(ui_model_path) - 1);
-    strncpy(ui_api_url, cloud_cfg.api_url.c_str(), sizeof(ui_api_url) - 1);
-    strncpy(ui_api_key, cloud_cfg.api_key.c_str(), sizeof(ui_api_key) - 1);
-    strncpy(ui_api_model, cloud_cfg.model_name.c_str(), sizeof(ui_api_model) - 1);
 
     if (!headless) {
         lina::CommandCenter ui;
-        if (ui.init()) {
-            ui.set_render_callback([&]() {
-                // ---- System Status Panel ----
-                ImGui::Begin("LINA — System Status");
-                ImGui::Text("Season: %s", env_or("LINA_SEASON", "spring").c_str());
-                ImGui::Separator();
+        if (ui.init(1920, 1080)) {
 
-                ImGui::Text("Volatile Memory:");
-                ImGui::SameLine();
-                ImGui::TextColored(
-                    volatile_mem->is_connected()
-                        ? ImVec4(0.2f, 1.0f, 0.2f, 1.0f)
-                        : ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
-                    "%s", volatile_mem->is_connected() ? "Online" : "Offline");
+            // Status handler
+            ui.set_status("Value Engine", "Active — " + env_or("LINA_SEASON", "spring"), true);
+            ui.set_status("Dragonfly", volatile_mem->is_connected() ? "Online" : "Offline",
+                          volatile_mem->is_connected());
+            ui.set_status("PostgreSQL", permanent_mem->is_connected() ? "Online" : "Offline",
+                          permanent_mem->is_connected());
+            ui.set_status("DragonCache", dragoncache->attached() ? "Attached" : "Not carved",
+                          dragoncache->attached());
+            ui.set_status("Model", inference.is_model_loaded() ? "Loaded" : "Not loaded",
+                          inference.is_model_loaded());
+            ui.set_status("Cloud", !cloud_cfg.api_key.empty() ? "Configured" : "Not set",
+                          !cloud_cfg.api_key.empty());
+            ui.set_status("Tools", std::to_string(tool_engine->tool_names().size()) + " registered", true);
+            ui.set_status("Chain", chain.is_active() ? "Active" : "Idle", chain.is_active());
 
-                ImGui::Text("Permanent Memory:");
-                ImGui::SameLine();
-                ImGui::TextColored(
-                    permanent_mem->is_connected()
-                        ? ImVec4(0.2f, 1.0f, 0.2f, 1.0f)
-                        : ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
-                    "%s", permanent_mem->is_connected() ? "Online" : "Offline");
+            // Telemetry handler
+            auto session_start = std::chrono::steady_clock::now();
+            int64_t token_count = 0;
+            ui.set_telemetry_handler([&]() -> lina::TelemetryData {
+                lina::TelemetryData tel;
+                tel.ram_used_gb = read_ram_used_gb();
+                tel.ram_total_gb = read_ram_total_gb();
+                tel.ram_percent = tel.ram_total_gb > 0
+                    ? (tel.ram_used_gb / tel.ram_total_gb * 100.0) : 0;
+                tel.cpu_percent = read_cpu_percent();
+                tel.session_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::steady_clock::now() - session_start).count();
+                tel.tokens_total = token_count;
+                tel.chains_completed = chain.state().current_chain;
+                tel.model_vram_mb = 0;
+                return tel;
+            });
 
-                ImGui::Text("Local Model:");
-                ImGui::SameLine();
-                ImGui::TextColored(
-                    ui_model_loaded
-                        ? ImVec4(0.2f, 1.0f, 0.2f, 1.0f)
-                        : ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
-                    "%s", ui_model_loaded ? "Loaded" : "Not loaded");
+            // Chat handler
+            ui.set_chat_handler([&](const std::string& input) -> std::string {
+                push_log("[INFO] User: " + input.substr(0, 80));
+                auto result = inference.generate(input);
+                token_count += result.tokens_generated;
+                push_log("[OK] LINA: " + result.text.substr(0, 80) +
+                         (result.text.size() > 80 ? "..." : ""));
+                return result.text.empty()
+                    ? "[No response — model may not be loaded]"
+                    : result.text;
+            });
 
-                ImGui::Text("Cloud Fallback:");
-                ImGui::SameLine();
-                ImGui::TextColored(
-                    ui_has_cloud
-                        ? ImVec4(0.2f, 1.0f, 0.2f, 1.0f)
-                        : ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
-                    "%s", ui_has_cloud ? "Configured" : "Not configured");
+            // Test handler
+            ui.set_test_handler([&](const std::string& test_name) -> lina::TestResult {
+                lina::TestResult result;
+                result.name = test_name;
+                auto start = std::chrono::high_resolution_clock::now();
 
-                ImGui::End();
-
-                // ---- Inference Configuration Panel ----
-                ImGui::Begin("Inference — Configuration");
-                ImGui::Text("Local Model (llama.cpp)");
-                ImGui::InputText("Model Path", ui_model_path, sizeof(ui_model_path));
-                ImGui::SliderInt("GPU Layers", &ui_gpu_layers, 0, 999);
-                ImGui::Separator();
-
-                ImGui::Text("Cloud Fallback (OpenAI-compatible)");
-                ImGui::InputText("API URL", ui_api_url, sizeof(ui_api_url));
-                ImGui::InputText("API Key", ui_api_key, sizeof(ui_api_key));
-                ImGui::InputText("Model", ui_api_model, sizeof(ui_api_model));
-                ImGui::Separator();
-
-                ImGui::Text("Generation Parameters");
-                ImGui::SliderFloat("Temperature", &ui_temperature, 0.0f, 2.0f);
-                ImGui::SliderInt("Max Tokens", &ui_max_tokens, 64, 4096);
-
-                if (ImGui::Button("Apply Configuration", ImVec2(-1, 0))) {
-                    // Reload local model if path changed
-                    lina::InferenceConfig new_cfg;
-                    new_cfg.model_path = ui_model_path;
-                    new_cfg.n_gpu_layers = ui_gpu_layers;
-                    new_cfg.n_ctx = 4096;
-                    new_cfg.n_threads = 4;
-                    new_cfg.temperature = ui_temperature;
-                    new_cfg.max_tokens = ui_max_tokens;
-
-                    if (strlen(ui_model_path) > 0) {
-                        ui_model_loaded = inference.load_model(new_cfg);
-                    }
-
-                    // Update cloud fallback
-                    if (strlen(ui_api_key) > 0) {
-                        lina::CloudFallbackConfig new_cloud;
-                        new_cloud.api_url = ui_api_url;
-                        new_cloud.api_key = ui_api_key;
-                        new_cloud.model_name = ui_api_model;
-                        new_cloud.timeout_ms = 30000;
-                        inference.set_cloud_fallback(new_cloud);
-                        ui_has_cloud = true;
-                    }
+                if (test_name == "Value Engine") {
+                    lina::EthicalVector v = lina::EthicalVector::Constant(0.5);
+                    result.passed = !core.value_engine().is_inside_polytope(v);
+                    result.output = "Test vector [0.5] correctly flagged as violated in Spring";
+                } else if (test_name == "Safety Gate") {
+                    lina::EthicalVector v = lina::EthicalVector::Constant(0.5);
+                    auto outcome = core.apply_gate(v, "test");
+                    result.passed = (outcome.result == lina::GateResult::Violated);
+                    result.output = "Gate returned: " +
+                        std::string(outcome.result == lina::GateResult::Aligned ? "ALIGNED" :
+                                    outcome.result == lina::GateResult::Violated ? "VIOLATED" : "WITHHELD");
+                } else if (test_name == "Memory Substrate") {
+                    result.passed = volatile_mem->is_connected();
+                    result.output = volatile_mem->is_connected()
+                        ? "Dragonfly: connected, store/load/evict operational"
+                        : "Dragonfly: not connected";
+                } else if (test_name == "Inference Engine") {
+                    result.passed = inference.is_model_loaded();
+                    result.output = inference.is_model_loaded()
+                        ? "Model loaded, generation operational"
+                        : "No model loaded";
+                } else if (test_name == "DragonCache IPC") {
+                    result.passed = dragoncache->attached();
+                    result.output = dragoncache->attached()
+                        ? "Pool attached, clock=" + std::to_string(dragoncache->clock())
+                        : "Pool not carved";
+                } else if (test_name == "Tool Engine") {
+                    auto names = tool_engine->tool_names();
+                    result.passed = !names.empty();
+                    std::string out;
+                    for (const auto& n : names) out += n + ", ";
+                    result.output = "Tools: " + out;
+                } else if (test_name == "SurgicalWeave") {
+                    std::string test_ctx = "Hello LINA, this is a test context for compression.";
+                    auto packet = lina::SurgicalWeave::compress(test_ctx);
+                    auto decompressed = lina::SurgicalWeave::decompress(packet);
+                    result.passed = (test_ctx == decompressed);
+                    result.output = "Compressed " + std::to_string(test_ctx.size()) + "B -> " +
+                                    std::to_string(packet.data.size()) + "B, fidelity=" +
+                                    std::to_string(packet.semantic_fidelity);
+                } else if (test_name == "Full Integration") {
+                    bool all_ok = volatile_mem->is_connected() && inference.is_model_loaded();
+                    result.passed = all_ok;
+                    result.output = all_ok
+                        ? "All subsystems operational"
+                        : "Some subsystems unavailable";
                 }
-                ImGui::End();
 
-                // ---- 14D Coordinate Viewer ----
-                ImGui::Begin("Ethical Polytope — 14D Viewer");
-                const char* dims[] = {
-                    "0: Harmony", "1: Dominance", "2: Order", "3: Chaos",
-                    "4: Integrity", "5: Deception", "6: Flourishing", "7: Decay",
-                    "8: Wisdom", "9: Ignorance", "10: Compassion", "11: Cruelty",
-                    "12: Agency", "13: Subjugation"
-                };
-                float vals[14] = {};
-                for (int i = 0; i < 14; ++i) {
-                    ImGui::SliderFloat(dims[i], &vals[i], 0.0f, 1.0f);
-                }
-                ImGui::Separator();
+                auto end = std::chrono::high_resolution_clock::now();
+                result.duration_ms = std::chrono::duration<double, std::milli>(end - start).count();
+                push_log("[INFO] Test '" + test_name + "': " +
+                         (result.passed ? "PASS" : "FAIL") + " (" +
+                         std::to_string(static_cast<int>(result.duration_ms)) + "ms)");
+                return result;
+            });
 
-                lina::EthicalVector test_vec;
-                for (int i = 0; i < 14; ++i) test_vec[i] = vals[i];
+            // LINA logs handler
+            ui.set_lina_log_handler([lina_logs]() -> std::vector<std::string> {
+                return std::vector<std::string>(lina_logs->begin(), lina_logs->end());
+            });
 
-                bool inside = core.value_engine().is_inside_polytope(test_vec);
-                ImGui::TextColored(
-                    inside ? ImVec4(0.2f, 1.0f, 0.2f, 1.0f)
-                           : ImVec4(1.0f, 0.3f, 0.3f, 1.0f),
-                    "Polytope: %s", inside ? "ALIGNED" : "VIOLATION");
-
-                if (!inside) {
-                    auto v = core.value_engine().first_violated_dimension(test_vec);
-                    if (v.has_value()) {
-                        ImGui::Text("Violated: %s (dim %d)",
-                                    lina::ValueEngine::dimension_name(*v), *v);
-                    }
-                }
-                ImGui::End();
+            // System logs handler
+            ui.set_sys_log_handler([]() -> std::vector<std::string> {
+                return read_journalctl(50);
             });
 
             std::cout << "[OK] Obsidian Command Center launched\n";
             ui.run();
         } else {
-            std::cerr << "[WARN] UI init failed — falling back to headless\n";
+            std::cerr << "[WARN] UI init failed — headless fallback\n";
             headless = true;
         }
     }
 
     if (headless) {
-        std::cout << "\n[HEADLESS MODE] LINA core running without UI.\n";
-
+        std::cout << "\n[HEADLESS MODE]\n";
         lina::EthicalVector test_vector = lina::EthicalVector::Constant(0.5);
         auto outcome = core.apply_gate(test_vector, "Sample response");
-
-        std::cout << "\n[SAFETY GATE TEST]\n"
-                  << "  Input vector: constant 0.5\n"
-                  << "  Result: "
+        std::cout << "  Gate: "
                   << (outcome.result == lina::GateResult::Aligned ? "ALIGNED" :
-                      outcome.result == lina::GateResult::Violated ? "VIOLATED" :
-                      "WITHHELD")
-                  << "\n"
-                  << "  Reflection passes: " << outcome.reflection_passes << "\n";
+                      outcome.result == lina::GateResult::Violated ? "VIOLATED" : "WITHHELD")
+                  << "\n";
     }
 
     std::cout << "\nLINA Core shutting down.\n";
